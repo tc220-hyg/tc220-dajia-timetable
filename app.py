@@ -116,6 +116,41 @@ st.markdown(
         opacity: 0.9;
         margin-top: 4px;
     }}
+
+    /* ===== 放大頂部功能分頁標籤（Tabs） ===== */
+    div[data-baseweb="tab-list"] {{
+        gap: 10px !important;
+        overflow-x: auto !important;
+        flex-wrap: nowrap !important;
+        padding: 6px 2px 10px 2px !important;
+        -webkit-overflow-scrolling: touch;
+    }}
+    button[data-baseweb="tab"] {{
+        font-size: 1.18em !important;
+        font-weight: 700 !important;
+        padding: 12px 22px !important;
+        border-radius: 10px !important;
+        background-color: #f0f4f8 !important;
+        border: 1.5px solid #d0d7de !important;
+        color: #24292f !important;
+        white-space: nowrap !important;
+        transition: all 0.2s ease;
+    }}
+    button[data-baseweb="tab"]:hover {{
+        background-color: #ddf4ff !important;
+        border-color: #0969da !important;
+        color: #0550ae !important;
+    }}
+    button[data-baseweb="tab"][aria-selected="true"] {{
+        background-color: #0969da !important;
+        border-color: #0969da !important;
+        color: #ffffff !important;
+        box-shadow: 0 3px 8px rgba(9, 105, 218, 0.25);
+    }}
+    div[data-baseweb="tab-highlight"] {{
+        display: none !important;
+    }}
+
     .tt-card {{
         border-radius: 10px;
         padding: 12px 8px;
@@ -232,6 +267,52 @@ st.markdown(
     .footer-credit a:hover {{
         text-decoration: underline;
     }}
+
+    /* ===== RWD 響應式設計（平板 / 手機自動適應） ===== */
+    @media (max-width: 1024px) {{
+        .hero-title {{
+            font-size: 1.45em !important;
+        }}
+        button[data-baseweb="tab"] {{
+            font-size: 1.05em !important;
+            padding: 10px 16px !important;
+        }}
+    }}
+
+    @media (max-width: 768px) {{
+        .block-container {{
+            padding-top: 0.8rem !important;
+            padding-left: 0.6rem !important;
+            padding-right: 0.6rem !important;
+            max-width: 100% !important;
+        }}
+        .hero-banner {{
+            padding: 14px 16px !important;
+        }}
+        .hero-title {{
+            font-size: 1.25em !important;
+        }}
+        .hero-sub {{
+            font-size: 0.85em !important;
+        }}
+        button[data-baseweb="tab"] {{
+            font-size: 0.98em !important;
+            padding: 10px 14px !important;
+        }}
+        .tt-card {{
+            min-height: 76px !important;
+            padding: 8px 6px !important;
+        }}
+        .teacher-info-box {{
+            font-size: 0.9em !important;
+            padding: 10px 12px !important;
+            line-height: 1.5 !important;
+        }}
+        .stButton > button, .stDownloadButton > button {{
+            min-height: 44px !important;
+            font-size: 0.95em !important;
+        }}
+    }}
     </style>
     """,
     unsafe_allow_html=True,
@@ -304,7 +385,6 @@ def build_teacher_hours_summary(df_all: pd.DataFrame) -> pd.DataFrame:
             else 0
         )
 
-        # 優先讀取試算表中已填寫的基本鐘點、減授、超鐘點
         basic_hours = first.get("基本鐘點", "") if "基本鐘點" in sub.columns else ""
         reduce_hours = first.get("減授", "") if "減授" in sub.columns else ""
         sheet_overtime = (
@@ -888,14 +968,16 @@ components.html(
     """
     <div id="live-clock" style="
         font-family: 'Microsoft JhengHei', sans-serif;
-        font-size: 18px;
+        font-size: 16px;
         font-weight: 700;
         color: #1f2937;
         background: #f0f4f8;
-        padding: 8px 16px;
+        padding: 8px 14px;
         border-radius: 8px;
         border-left: 5px solid #0969da;
         display: inline-block;
+        max-width: 100%;
+        box-sizing: border-box;
     "></div>
     <script>
     function updateClock() {
