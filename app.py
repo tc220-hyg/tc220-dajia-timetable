@@ -85,7 +85,7 @@ with st.sidebar:
     st.divider()
     st.header("🔗 線上簽署網址設定")
     app_base_url = st.text_input(
-        "你的網站網址（用來產生完整簽署連結）",
+        "自訂網站網址（留空會自動偵測）",
         value="",
         placeholder="例如：https://djsh-swap.streamlit.app",
     )
@@ -183,6 +183,40 @@ st.markdown(
     }}
     div[data-baseweb="tab-highlight"] {{
         display: none !important;
+    }}
+
+    /* ===== 顯眼版：待印清單（暫時清單）卡片 ===== */
+    .cart-card {{
+        background: #fff8e1;
+        color: #1f2328 !important;
+        border: 1.5px solid #f59e0b;
+        border-left: 6px solid #d97706;
+        border-radius: 10px;
+        padding: 12px 16px;
+        margin-bottom: 8px;
+        line-height: 1.6;
+        box-shadow: 0 2px 6px rgba(217, 119, 6, 0.12);
+    }}
+    .cart-card b, .cart-card span {{
+        color: #1f2328 !important;
+    }}
+    .cart-tag-normal {{
+        background: #0969da;
+        color: #ffffff !important;
+        padding: 2px 8px;
+        border-radius: 6px;
+        font-size: 0.85em;
+        font-weight: 700;
+        margin-right: 6px;
+    }}
+    .cart-tag-force {{
+        background: #cf222e;
+        color: #ffffff !important;
+        padding: 2px 8px;
+        border-radius: 6px;
+        font-size: 0.85em;
+        font-weight: 700;
+        margin-right: 6px;
     }}
 
     /* ===== 響應式橫向捲動週課表（教師/班級查詢用，深淺模式文字皆清晰） ===== */
@@ -1195,17 +1229,23 @@ if query_id:
                 key=f"sig_canvas_{row_idx}",
             )
             if st.button(f"✅ 確認同意並送出簽名（{target_teacher}）", key=f"sig_submit_{row_idx}", type="primary"):
-                if canvas.image_data is None or (canvas.image_data[:, :, :3].mean() > 254.5):
+                if canvas.image_data is None:
                     st.warning("⚠️ 您尚未簽名！請在白色框內簽名後再送出。")
                 else:
-                    b64_sig = canvas_to_base64(canvas.image_data)
-                    now_str = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M")
-                    # 更新狀態(R=18)、簽署時間(S=19)、簽名圖Base64(T=20)
-                    ws.update_cell(row_idx, 18, "已簽署")
-                    ws.update_cell(row_idx, 19, now_str)
-                    ws.update_cell(row_idx, 20, b64_sig)
-                    st.success("🎉 簽署完成！感謝您的協助。")
-                    st.rerun()
+                    # 檢查非白色像素（RGB < 240）是否超過 20 點，避免細筆畫被誤判為空白
+                    rgb = canvas.image_data[:, :, :3]
+                    drawn_pixels = ((rgb[:, :, 0] < 240) | (rgb[:, :, 1] < 240) | (rgb[:, :, 2] < 240)).sum()
+                    if drawn_pixels < 20:
+                        st.warning("⚠️ 您尚未簽名！請在白色框內簽名後再送出。")
+                    else:
+                        b64_sig = canvas_to_base64(canvas.image_data)
+                        now_str = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M")
+                        # 更新狀態(R=18)、簽署時間(S=19)、簽名圖Base64(T=20)
+                        ws.update_cell(row_idx, 18, "已簽署")
+                        ws.update_cell(row_idx, 19, now_str)
+                        ws.update_cell(row_idx, 20, b64_sig)
+                        st.success("🎉 簽署完成！感謝您的協助。")
+                        st.rerun()
 
     st.markdown(
         """
@@ -1831,18 +1871,25 @@ with tab_swap:
     if st.session_state.swap_cart:
         st.session_state.swap_cart = sort_swap_items(st.session_state.swap_cart)
         for idx, item in enumerate(st.session_state.swap_cart):
-            rc1, rc2 = st.columns([5, 1])
-            tag = "強行／未勾選" if item.get("force_swap") else item["swap_type"]
+            rc1, rc2 = st.columns([5.2, 0.8])
+            is_force = item.get("force_swap", False)
+            tag_text = "強行／未勾選" if is_force else item["swap_type"]
+            tag_cls = "cart-tag-force" if is_force else "cart-tag-normal"
             tgt_t_str = f"（{item.get('tgt_teacher')}）" if item.get("tgt_teacher") else ""
             with rc1:
                 st.markdown(
-                    f"**{idx + 1}. [{tag}]** 原：{item['orig_date'].month}/{item['orig_date'].day} ({item['orig_day']}) "
+                    f"<div class='cart-card'>"
+                    f"<b>{idx + 1}.</b> <span class='{tag_cls}'>{tag_text}</span>"
+                    f"<b>原：</b>{item['orig_date'].month}/{item['orig_date'].day} ({item['orig_day']}) "
                     f"{item['orig_period']} {item['orig_class']} {item['orig_subject']} "
-                    f"→ 調/代：{item['tgt_date'].month}/{item['tgt_date'].day} ({item['tgt_day']}) "
+                    f"<b> ➔ 調/代：</b>{item['tgt_date'].month}/{item['tgt_date'].day} ({item['tgt_day']}) "
                     f"{item['tgt_period']} {item['tgt_class']} {item['tgt_subject']}{tgt_t_str}"
+                    f"</div>",
+                    unsafe_allow_html=True,
                 )
             with rc2:
-                if st.button("🗑️ 移除", key=f"del_{idx}"):
+                st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
+                if st.button("🗑️ 移除", key=f"del_{idx}", use_container_width=True):
                     st.session_state.swap_cart.pop(idx)
                     st.rerun()
 
@@ -1920,12 +1967,77 @@ with tab_swap:
 
         if st.session_state.last_created_id:
             cid = st.session_state.last_created_id
-            base = app_base_url.rstrip("/")
-            share_link = f"{base}/?id={cid}" if base else f"/?id={cid}"
-            st.info(
-                f"🔗 **專屬簽署連結已產生！** 請傳給對方老師（透過 LINE 或校內 Mail）：\n\n"
-                f"`{share_link}`\n\n"
-                f"（若左方僅顯示 `/?id=...`，請在左側欄「網站網址設定」填入你的 Streamlit 網址即可產生完整連結。）"
+            manual_base = app_base_url.rstrip("/")
+            components.html(
+                f"""
+                <div style="
+                    background: #eef6ff;
+                    border: 1.5px solid #0969da;
+                    border-radius: 10px;
+                    padding: 12px 16px;
+                    font-family: 'Microsoft JhengHei', sans-serif;
+                ">
+                    <div style="font-weight:700;color:#0550ae;margin-bottom:8px;">
+                        🔗 專屬簽署連結已產生！（可直接複製傳給對方老師）
+                    </div>
+                    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                        <input id="share-url" type="text" readonly style="
+                            flex: 1;
+                            min-width: 240px;
+                            padding: 8px 10px;
+                            border: 1px solid #93c5fd;
+                            border-radius: 6px;
+                            font-size: 14px;
+                            color: #1f2328;
+                            background: #ffffff;
+                        " />
+                        <button id="copy-btn" onclick="copyShareUrl()" style="
+                            background: #0969da;
+                            color: #ffffff;
+                            border: none;
+                            padding: 9px 16px;
+                            border-radius: 6px;
+                            font-size: 14px;
+                            font-weight: 700;
+                            cursor: pointer;
+                            white-space: nowrap;
+                        ">📋 一鍵複製連結</button>
+                    </div>
+                </div>
+                <script>
+                    (function() {{
+                        const manual = "{manual_base}";
+                        let base = manual;
+                        if (!base) {{
+                            try {{
+                                base = window.parent.location.origin + window.parent.location.pathname.replace(/\\/$/, "");
+                            }} catch (e) {{
+                                base = window.location.origin;
+                            }}
+                        }}
+                        const fullUrl = base + "/?id={cid}";
+                        document.getElementById("share-url").value = fullUrl;
+                    }})();
+
+                    function copyShareUrl() {{
+                        const input = document.getElementById("share-url");
+                        const btn = document.getElementById("copy-btn");
+                        navigator.clipboard.writeText(input.value).then(() => {{
+                            btn.innerText = "✅ 已複製！";
+                            btn.style.background = "#1a7f37";
+                            setTimeout(() => {{
+                                btn.innerText = "📋 一鍵複製連結";
+                                btn.style.background = "#0969da";
+                            }}, 2000);
+                        }}).catch(() => {{
+                            input.select();
+                            document.execCommand("copy");
+                            btn.innerText = "✅ 已複製！";
+                        }});
+                    }}
+                </script>
+                """,
+                height=110,
             )
     else:
         st.info("請先選擇教師與課程，再點選上方課表按鈕加入調代課單清單。")
