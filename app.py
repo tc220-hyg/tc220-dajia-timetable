@@ -13,10 +13,9 @@ from docx.shared import Cm, Pt
 from google.oauth2.service_account import Credentials
 import gspread
 import pandas as pd
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 import streamlit as st
 import streamlit.components.v1 as components
-from streamlit_drawable_canvas import st_canvas
 
 st.set_page_config(
     page_title="臺中市立大甲高中 115-1 課表查詢與調代課系統",
@@ -530,15 +529,6 @@ def load_swap_records():
     """快取 15 秒，避免每次操作都打 Google API 導致 429 Quota exceeded 錯誤。"""
     ws = get_swap_worksheet()
     return ws.get_all_records()
-
-
-def canvas_to_base64(image_data) -> str:
-    """將手寫簽名畫布轉成輕量 PNG Base64 字串，避免超過 Google 試算表儲存格上限。"""
-    img = Image.fromarray(image_data.astype("uint8"), "RGBA")
-    img.thumbnail((320, 120))
-    buf = BytesIO()
-    img.save(buf, format="PNG")
-    return base64.b64encode(buf.getvalue()).decode("utf-8")
 
 
 def get_teacher_code(df_all: pd.DataFrame, teacher_name: str) -> str:
@@ -1157,7 +1147,7 @@ if query_id:
         <div class="hero-banner">
             <div>
                 <div class="hero-title">✍️ 臺中市立大甲高中 教師調代課線上簽署</div>
-                <div class="hero-sub">防誤簽保護模式｜請核對身份後再進行電子手寫簽名</div>
+                <div class="hero-sub">防誤簽保護模式｜請核對身份後再進行電子簽署</div>
             </div>
         </div>
         """,
@@ -1206,7 +1196,7 @@ if query_id:
         st.markdown("##### 🔒 步驟 1：身分驗證（防止連結傳錯被誤簽）")
         if expected_code:
             user_verify = st.text_input(
-                f"請輸入「{target_teacher}」老師的 **教師代碼** 以解鎖簽名板：",
+                f"請輸入「{target_teacher}」老師的 **教師代碼** 以解鎖簽署：",
                 key=f"verify_code_{row_idx}",
                 type="password",
             )
@@ -1215,7 +1205,7 @@ if query_id:
                 st.error("❌ 教師代碼不符，請重新確認！")
         else:
             user_verify = st.text_input(
-                "本筆無對應教師資料，請輸入校內預設驗證碼（`djsh`）以解鎖簽名板：",
+                "本筆無對應教師資料，請輸入校內預設驗證碼（`djsh`）以解鎖簽署：",
                 key=f"verify_djsh_{row_idx}",
                 type="password",
             )
@@ -1224,45 +1214,67 @@ if query_id:
                 st.error("❌ 驗證碼不符，請輸入 `djsh`！")
 
         if verified:
-            st.success("✅ 身分驗證通過！請於下方框內簽名。")
-            st.markdown("##### ✍️ 步驟 2：手寫簽名（滑鼠或手機觸控皆可）")
-            canvas = st_canvas(
-                stroke_width=4,
-                stroke_color="#000000",
-                background_color="#FFFFFF",
-                height=150,
-                width=360,
-                drawing_mode="freedraw",
-                update_streamlit=True,
-                key=f"sig_canvas_{row_idx}",
+            st.success("✅ 身分驗證通過！請選擇以下任一種方式完成簽署：")
+            sig_method = st.radio(
+                "選擇簽署方式",
+                ["🖨️ 產生電子簽名章（最推薦・一鍵秒簽）", "📷 上傳手寫簽名圖片（PNG/JPG）"],
+                horizontal=True,
+                key=f"sig_method_{row_idx}",
             )
-            if st.button(f"✅ 確認同意並送出簽名（{target_teacher or '預設簽署'}）", key=f"sig_submit_{row_idx}", type="primary"):
-                with st.spinner("正在儲存簽名，請稍候..."):
-                    try:
-                        img_data = canvas.image_data
-                    except Exception:
-                        img_data = None
 
-                    if img_data is None:
-                        st.warning("⚠️ 畫布尚未同步完成！請在白色框內多劃一筆，停頓 1 秒後再按送出。")
-                    else:
-                        rgb = img_data[:, :, :3]
-                        drawn_pixels = ((rgb[:, :, 0] < 240) | (rgb[:, :, 1] < 240) | (rgb[:, :, 2] < 240)).sum()
-                        if drawn_pixels < 15:
-                            st.warning("⚠️ 偵測不到您的簽名！請在白色框內簽名後再送出。")
-                        else:
-                            try:
-                                b64_sig = canvas_to_base64(img_data)
-                                now_str = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M")
-                                ws = get_swap_worksheet()
-                                ws.update_cell(row_idx, 18, "已簽署")
-                                ws.update_cell(row_idx, 19, now_str)
-                                ws.update_cell(row_idx, 20, b64_sig)
-                                load_swap_records.clear()
-                                st.success("🎉 簽署完成！感謝您的協助。（可關閉此分頁）")
-                                st.balloons()
-                            except Exception as e:
-                                st.error(f"❌ 寫入 Google 試算表失敗：{e}")
+            sig_b64_ready = ""
+            if "產生電子簽名章" in sig_method:
+                signer_name = st.text_input(
+                    "確認簽署人姓名（將自動產生簽名章圖檔並嵌入調代課單）：",
+                    value=target_teacher or "",
+                    key=f"signer_name_{row_idx}",
+                )
+                if signer_name.strip():
+                    img = Image.new("RGBA", (320, 120), (255, 255, 255, 0))
+                    draw = ImageDraw.Draw(img)
+                    # 外框（仿職章）
+                    draw.rectangle([10, 15, 310, 105], outline=(180, 0, 0, 255), width=4)
+                    # 嘗試載入中文字型，若無則使用預設字型
+                    try:
+                        font = ImageFont.truetype("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 42)
+                    except Exception:
+                        font = ImageFont.load_default()
+                    text = f"{signer_name.strip()}（電子簽）"
+                    draw.text((28, 38), text, fill=(180, 0, 0, 255), font=font)
+                    buf = BytesIO()
+                    img.save(buf, format="PNG")
+                    sig_b64_ready = base64.b64encode(buf.getvalue()).decode("utf-8")
+                    st.image(buf.getvalue(), caption="預覽即將嵌入調代課單的電子簽章", width=220)
+            else:
+                uploaded_sig = st.file_uploader(
+                    "請上傳您的手寫簽名圖檔（白底拍照或截圖皆可）：",
+                    type=["png", "jpg", "jpeg"],
+                    key=f"sig_upload_{row_idx}",
+                )
+                if uploaded_sig is not None:
+                    img = Image.open(uploaded_sig).convert("RGBA")
+                    img.thumbnail((320, 120))
+                    buf = BytesIO()
+                    img.save(buf, format="PNG")
+                    sig_b64_ready = base64.b64encode(buf.getvalue()).decode("utf-8")
+                    st.image(buf.getvalue(), caption="預覽即將嵌入調代課單的手寫簽名", width=220)
+
+            if st.button(f"✅ 確認同意並送出簽署（{target_teacher or '預設簽署'}）", key=f"sig_submit_{row_idx}", type="primary"):
+                if not sig_b64_ready:
+                    st.warning("⚠️ 請先確認簽署人姓名或上傳簽名圖片後，再按送出！")
+                else:
+                    with st.spinner("正在寫入 Google 試算表，請稍候..."):
+                        try:
+                            now_str = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M")
+                            ws = get_swap_worksheet()
+                            ws.update_cell(row_idx, 18, "已簽署")
+                            ws.update_cell(row_idx, 19, now_str)
+                            ws.update_cell(row_idx, 20, sig_b64_ready)
+                            load_swap_records.clear()
+                            st.success("🎉 簽署完成！感謝您的協助。（可關閉此分頁）")
+                            st.balloons()
+                        except Exception as e:
+                            st.error(f"❌ 寫入 Google 試算表失敗：{e}")
 
     st.markdown(
         """
