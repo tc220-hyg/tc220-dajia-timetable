@@ -1,12 +1,7 @@
 from datetime import date, datetime, time, timedelta, timezone
-from email import encoders
-from email.mime.base import MIMEBase
-from email.mime.multipart import MIMEMultipart
-from email.mime.text import MIMEText
 from io import BytesIO
 import html
 import re
-import smtplib
 from docx import Document
 from docx.enum.table import WD_ALIGN_VERTICAL, WD_ROW_HEIGHT_RULE, WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -330,8 +325,9 @@ st.markdown(
         border-radius: 8px;
         text-align: center;
         font-weight: 700;
-        font-size: 1.08em;
+        font-size: 1.05em;
         color: #7d4e00;
+        line-height: 1.7;
     }}
     .footer-credit {{
         margin-top: 10px;
@@ -432,6 +428,17 @@ def is_lesson_in_past(lesson_date: date, period_str: str) -> bool:
     start_t = PERIOD_START_TIME.get(period_str, time(8, 0))
     lesson_dt = datetime.combine(lesson_date, start_t, tzinfo=TW_TZ)
     return lesson_dt < now_dt
+
+
+def sort_swap_items(items: list) -> list:
+    """依原課程日期由早到晚、同日依節次順序排列。"""
+    return sorted(
+        items,
+        key=lambda it: (
+            it["orig_date"],
+            PERIOD_TO_NUM.get(it["orig_period"], 99),
+        ),
+    )
 
 
 @st.cache_data(ttl=300)
@@ -622,7 +629,8 @@ def generate_swap_docx(
     items: list,
     font_name: str = "標楷體",
 ) -> BytesIO:
-    """精準限制於單頁 A4 橫向（29.7 x 21.0 cm），每頁固定 5 節。"""
+    """精準限制於單頁 A4 橫向（29.7 x 21.0 cm），自動依原課程日期排序，每頁固定 5 節。"""
+    sorted_items = sort_swap_items(items)
     doc = Document()
 
     section = doc.sections[0]
@@ -635,8 +643,8 @@ def generate_swap_docx(
 
     rows_per_page = 5
     pages = [
-        items[i : i + rows_per_page]
-        for i in range(0, max(len(items), 1), rows_per_page)
+        sorted_items[i : i + rows_per_page]
+        for i in range(0, max(len(sorted_items), 1), rows_per_page)
     ]
 
     roc_s_y = start_date.year - 1911
@@ -770,14 +778,18 @@ def generate_swap_docx(
 
                 tgt_subj = it["tgt_subject"]
                 if "空堂強行調課" in tgt_subj:
+                    cell_tgt = table.cell(row_idx, 12)
                     set_cell_text(
-                        table.cell(row_idx, 12),
+                        cell_tgt,
                         "空堂強行調課",
                         font_name=font_name,
-                        size_pt=10.5,
-                        align=WD_ALIGN_PARAGRAPH.CENTER,
-                        valign=WD_ALIGN_VERTICAL.CENTER,
+                        size_pt=7.5,
+                        align=WD_ALIGN_PARAGRAPH.RIGHT,
+                        valign=WD_ALIGN_VERTICAL.BOTTOM,
                     )
+                    tcPr = cell_tgt._tc.get_or_add_tcPr()
+                    if tcPr.find(qn("w:noWrap")) is None:
+                        tcPr.append(OxmlElement("w:noWrap"))
                 elif it.get("force_swap", False):
                     set_cell_text(
                         table.cell(row_idx, 12),
@@ -855,10 +867,11 @@ def build_printable_html(
     items: list,
     font_name: str = "標楷體",
 ) -> str:
+    sorted_items = sort_swap_items(items)
     rows_per_page = 5
     pages = [
-        items[i : i + rows_per_page]
-        for i in range(0, max(len(items), 1), rows_per_page)
+        sorted_items[i : i + rows_per_page]
+        for i in range(0, max(len(sorted_items), 1), rows_per_page)
     ]
     roc_s_y = start_date.year - 1911
     roc_e_y = end_date.year - 1911
@@ -885,7 +898,10 @@ def build_printable_html(
 
                 tgt_subj = html.escape(it["tgt_subject"])
                 if "空堂強行調課" in it["tgt_subject"]:
-                    subj_td = "<td style='text-align:center;font-size:12px;'>空堂強行調課</td>"
+                    subj_td = (
+                        "<td style='vertical-align:bottom;text-align:right;"
+                        "font-size:9px;white-space:nowrap;'>空堂強行調課</td>"
+                    )
                 elif it.get("force_swap", False):
                     subj_td = f"<td>{tgt_subj}<br>(強行)</td>"
                 else:
@@ -1002,50 +1018,6 @@ def build_printable_html(
     """
 
 
-# ---------- 方案 B：SMTP 後台自動寄送含 Word 附件 ----------
-def send_email_with_docx(
-    to_email: str,
-    subject: str,
-    body_text: str,
-    docx_bytes: bytes,
-    filename: str,
-):
-    smtp_email = st.secrets.get("SMTP_EMAIL", "")
-    smtp_password = st.secrets.get("SMTP_PASSWORD", "")
-    smtp_server = st.secrets.get("SMTP_SERVER", "smtp.gmail.com")
-    smtp_port = int(st.secrets.get("SMTP_PORT", 587))
-
-    if not smtp_email or not smtp_password:
-        return (
-            False,
-            "尚未在 Streamlit Secrets 設定 `SMTP_EMAIL` 與 `SMTP_PASSWORD`，請先至後台 Secrets 完成設定。",
-        )
-
-    msg = MIMEMultipart()
-    msg["From"] = smtp_email
-    msg["To"] = to_email
-    msg["Subject"] = subject
-    msg.attach(MIMEText(body_text, "plain", "utf-8"))
-
-    part = MIMEBase(
-        "application",
-        "vnd.openxmlformats-officedocument.wordprocessingml.document",
-    )
-    part.set_payload(docx_bytes)
-    encoders.encode_base64(part)
-    part.add_header("Content-Disposition", "attachment", filename=filename)
-    msg.attach(part)
-
-    try:
-        with smtplib.SMTP(smtp_server, smtp_port, timeout=15) as server:
-            server.starttls()
-            server.login(smtp_email, smtp_password)
-            server.send_message(msg)
-        return True, f"✅ 已成功將調代課單（含 Word 附件）寄送至 **{to_email}**！"
-    except Exception as e:
-        return False, f"❌ 寄信失敗：{e}"
-
-
 # ---------- 初始化 Session State ----------
 if "swap_cart" not in st.session_state:
     st.session_state.swap_cart = []
@@ -1063,7 +1035,7 @@ st.markdown(
     <div class="hero-banner">
         <div>
             <div class="hero-title">📅 臺中市立大甲高中 115-1 課表查詢與調代課系統</div>
-            <div class="hero-sub">教學組課務查詢｜個人與班級課表檢視｜調代課單自動產出</div>
+            <div class="hero-sub">個人與班級課表檢視｜調代課單自動排序與產出（輔助工具，非教學組官方系統）</div>
         </div>
     </div>
     """,
@@ -1178,6 +1150,7 @@ def try_add_swap(item: dict):
         return False
 
     st.session_state.swap_cart.append(item)
+    st.session_state.swap_cart = sort_swap_items(st.session_state.swap_cart)
     st.session_state.selected_orig_lbl = "請選擇"
 
     orig_past = is_lesson_in_past(item["orig_date"], item["orig_period"])
@@ -1191,7 +1164,7 @@ def try_add_swap(item: dict):
         st.session_state.swap_alert = (
             "warning",
             f"⚠️ 鐘點費不同，請注意！已將 星期{item['orig_day']} {item['orig_period']} "
-            f"與 {item['tgt_date'].month}/{item['tgt_date'].day} 星期{item['tgt_day']} {item['tgt_period']} 加入清單。{extra_msg}{past_note}",
+            f"與 {item['tgt_date'].month}/{item['tgt_date'].day} 星期{item['tgt_day']} {item['tgt_period']} 加入清單並自動依日期排序。{extra_msg}{past_note}",
         )
     elif item.get("force_swap", False):
         st.session_state.swap_alert = (
@@ -1207,7 +1180,7 @@ def try_add_swap(item: dict):
     else:
         st.session_state.swap_alert = (
             "success",
-            f"✅ 已加入調課：{item['tgt_date'].month}/{item['tgt_date'].day} 星期{item['tgt_day']} {item['tgt_period']}（{item['tgt_subject']}）！",
+            f"✅ 已加入調課：{item['tgt_date'].month}/{item['tgt_date'].day} 星期{item['tgt_day']} {item['tgt_period']}（{item['tgt_subject']}）！（已自動依日期排序）",
         )
     return True
 
@@ -1251,7 +1224,7 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
         )
     with dc2:
         st.caption(
-            "🔵 原課程 🟢 可調課 🟡 第八節鐘點費不同 🔴 衝堂（可強行） ⬜ 無排課（可強行） ⛔ 週三 6、7 節禁調 ⏰ 早於當下時間"
+            "🔵 原課程 🟢 可調課 🟡 第八節鐘點費不同 🚫 本人已有課（禁止調） 🔴 對方衝堂（可強行） ⬜ 無排課（可強行） ⛔ 週三 6、7 節禁調 ⏰ 早於當下時間"
         )
 
     df_cls = df_all[df_all["班級名稱"] == orig_class]
@@ -1281,35 +1254,43 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
             tgt_dup = is_tgt_in_cart(cell_tgt_date, d, p)
             cell_past = is_lesson_in_past(cell_tgt_date, p)
             past_badge_html = "<div class='tt-badge' style='color:#cf222e;'>⏰ 已過當下時間</div>" if cell_past else ""
+            a_busy = len(find_teacher_lessons(df_all, teacher_a, d, p)) > 0
 
             with row_cols[di + 1]:
                 if len(cell_df) == 0:
-                    if wed_banned:
-                        dup_note = "｜已選過此時間" if tgt_dup else ""
+                    if a_busy:
                         st.markdown(
-                            f"<div class='tt-card tt-banned'><div class='tt-meta'>無排課</div><div class='tt-badge'>⛔ 週三下午禁調{dup_note}</div>{past_badge_html}</div>",
+                            f"<div class='tt-card tt-red'><div class='tt-meta'>無排課</div>"
+                            f"<div class='tt-badge'>🚫 {teacher_a}該節已有課，不可調</div>{past_badge_html}</div>",
                             unsafe_allow_html=True,
                         )
-                        btn_lbl, key_pfx = "強行調課", "dlg_empty_ban"
                     else:
-                        p8_badge = "<div class='tt-badge' style='color:#9a6700;'>⚠️ 鐘點費不同</div>" if diff_p8 else ""
-                        dup_badge = "<div class='tt-badge' style='color:#cf222e;'>⚠️ 已選過此時間</div>" if tgt_dup else ""
-                        st.markdown(
-                            f"<div class='tt-card tt-empty'><div class='tt-meta'>無排課</div>{p8_badge}{dup_badge}{past_badge_html}</div>",
-                            unsafe_allow_html=True,
-                        )
-                        btn_lbl, key_pfx = "強行選這節", "dlg_empty"
+                        if wed_banned:
+                            dup_note = "｜已選過此時間" if tgt_dup else ""
+                            st.markdown(
+                                f"<div class='tt-card tt-banned'><div class='tt-meta'>無排課</div><div class='tt-badge'>⛔ 週三下午禁調{dup_note}</div>{past_badge_html}</div>",
+                                unsafe_allow_html=True,
+                            )
+                            btn_lbl, key_pfx = "強行調課", "dlg_empty_ban"
+                        else:
+                            p8_badge = "<div class='tt-badge' style='color:#9a6700;'>⚠️ 鐘點費不同</div>" if diff_p8 else ""
+                            dup_badge = "<div class='tt-badge' style='color:#cf222e;'>⚠️ 已選過此時間</div>" if tgt_dup else ""
+                            st.markdown(
+                                f"<div class='tt-card tt-empty'><div class='tt-meta'>無排課</div>{p8_badge}{dup_badge}{past_badge_html}</div>",
+                                unsafe_allow_html=True,
+                            )
+                            btn_lbl, key_pfx = "強行選這節", "dlg_empty"
 
-                    if not tgt_dup:
-                        if st.button(btn_lbl, key=f"{key_pfx}_{orig_class}_{d}_{p}_{cell_tgt_date}", use_container_width=True):
-                            try_add_swap({
-                                "swap_type": "強行", "force_swap": True,
-                                "orig_date": actual_orig_date, "orig_day": orig_day, "orig_period": orig_period,
-                                "orig_class": orig_class, "orig_subject": orig_subject,
-                                "tgt_date": cell_tgt_date, "tgt_day": d, "tgt_period": p,
-                                "tgt_class": orig_class, "tgt_subject": "空堂強行調課",
-                            })
-                            st.rerun()
+                        if not tgt_dup:
+                            if st.button(btn_lbl, key=f"{key_pfx}_{orig_class}_{d}_{p}_{cell_tgt_date}", use_container_width=True):
+                                try_add_swap({
+                                    "swap_type": "強行", "force_swap": True,
+                                    "orig_date": actual_orig_date, "orig_day": orig_day, "orig_period": orig_period,
+                                    "orig_class": orig_class, "orig_subject": orig_subject,
+                                    "tgt_date": cell_tgt_date, "tgt_day": d, "tgt_period": p,
+                                    "tgt_class": orig_class, "tgt_subject": "空堂強行調課",
+                                })
+                                st.rerun()
                 else:
                     is_orig = (cell_tgt_date == actual_orig_date and p == orig_period)
 
@@ -1321,7 +1302,15 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
                     else:
                         r = cell_df.iloc[0]
                         subj, other_t = r["科目"], r["教師姓名"]
-                        if wed_banned:
+                        if a_busy:
+                            dup_note = "｜已選過此時間" if tgt_dup else ""
+                            st.markdown(
+                                f"<div class='tt-card tt-red'><div class='tt-subj'>{subj}</div>"
+                                f"<div class='tt-meta'>{other_t}</div>"
+                                f"<div class='tt-badge'>🚫 {teacher_a}該節已有課，不可調{dup_note}</div>{past_badge_html}</div>",
+                                unsafe_allow_html=True,
+                            )
+                        elif wed_banned:
                             dup_note = "｜已選過此時間" if tgt_dup else ""
                             st.markdown(
                                 f"<div class='tt-card tt-banned'><div class='tt-subj'>{subj}</div><div class='tt-meta'>{other_t}</div><div class='tt-badge'>⛔ 週三下午禁調{dup_note}</div>{past_badge_html}</div>",
@@ -1338,14 +1327,12 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
                                     })
                                     st.rerun()
                         else:
-                            a_busy = len(find_teacher_lessons(df_all, teacher_a, d, p)) > 0
                             b_busy = len(find_teacher_lessons(df_all, other_t, orig_day, orig_period)) > 0
                             dup_note = "｜已選過此時間" if tgt_dup else ""
-                            if a_busy or b_busy:
-                                reason = "雙方皆衝堂" if (a_busy and b_busy) else (f"{other_t}原時段有課" if b_busy else f"{teacher_a}該節有課")
+                            if b_busy:
                                 p8_tag = "｜鐘點費不同" if diff_p8 else ""
                                 st.markdown(
-                                    f"<div class='tt-card tt-red'><div class='tt-subj'>{subj}</div><div class='tt-meta'>{other_t}</div><div class='tt-badge'>✕ {reason}{p8_tag}{dup_note}</div>{past_badge_html}</div>",
+                                    f"<div class='tt-card tt-red'><div class='tt-subj'>{subj}</div><div class='tt-meta'>{other_t}</div><div class='tt-badge'>✕ {other_t}原時段有課{p8_tag}{dup_note}</div>{past_badge_html}</div>",
                                     unsafe_allow_html=True,
                                 )
                                 btn_lbl, swap_t, is_force = "強行調課", "強行", True
@@ -1451,64 +1438,118 @@ with tab_swap:
             st.markdown(f"#### 🗓️ **{teacher_a}** 老師 個人週課表（點選按鈕會跳出對調課視窗）")
             st.caption("🟣 紫色：已加入清單 ⛔ 灰色：週三下午 6、7 節禁調 ⏰ 早於當下時間（點擊會跳出警告）")
 
-            hdr_orig = st.columns([0.85] + [2] * 5)
-            hdr_orig[0].markdown("**節次**")
-            for di, d in enumerate(DAYS):
-                d_date = calc_date_in_week(orig_date, d)
-                hdr_orig[di + 1].markdown(
-                    f"<div style='text-align:center;font-weight:700;'>星期{d}<br><span style='font-weight:400;color:#57606a;'>({d_date.month}/{d_date.day})</span></div>",
-                    unsafe_allow_html=True,
-                )
+            view_mode = st.radio(
+                "課表檢視模式",
+                ["💻 電腦橫式（週一～週五）", "📱 手機直式（週一 1～8 節依序排列）"],
+                horizontal=True,
+                key="swap_view_mode",
+            )
 
-            for p in PERIODS:
-                if p == "第五節":
-                    render_noon_line()
-                row_orig = st.columns([0.85] + [2] * 5)
-                row_orig[0].markdown(
-                    f"<div style='padding-top:28px;font-weight:700;text-align:center;'>{p}</div>",
-                    unsafe_allow_html=True,
-                )
-                for di, d in enumerate(DAYS):
+            if "手機直式" in view_mode:
+                for d in DAYS:
                     d_date = calc_date_in_week(orig_date, d)
-                    cell_df = df_a_all[(df_a_all["星期"] == d) & (df_a_all["節次"] == p)]
-                    with row_orig[di + 1]:
+                    st.markdown(f"##### 📅 星期{d}（{d_date.month}/{d_date.day}）")
+                    for p in PERIODS:
+                        if p == "第五節":
+                            render_noon_line()
+                        cell_df = df_a_all[(df_a_all["星期"] == d) & (df_a_all["節次"] == p)]
                         if len(cell_df) == 0:
-                            st.markdown("<div class='tt-card tt-empty'><div class='tt-meta'>無排課</div></div>", unsafe_allow_html=True)
+                            st.markdown(
+                                f"<div class='tt-card tt-empty' style='min-height:56px;'>"
+                                f"<div class='tt-meta'><b>{p}</b>｜無排課</div></div>",
+                                unsafe_allow_html=True,
+                            )
                         else:
                             rw = cell_df.iloc[0]
                             already_added = is_orig_in_cart(d_date, d, p)
                             wed_ban = is_wed_afternoon_banned(d, p)
                             orig_past = is_lesson_in_past(d_date, p)
-                            past_tag = "<div class='tt-badge' style='color:#cf222e;'>⏰ 已過期</div>" if orig_past else ""
-
+                            past_tag = " ｜ ⏰ 已過期" if orig_past else ""
                             if already_added:
                                 st.markdown(
-                                    f"<div class='tt-card tt-done'><div class='tt-subj'>{rw['科目']}</div>"
-                                    f"<div class='tt-meta'>{rw['班級名稱']}｜{rw['教室/備註']}</div>"
-                                    f"<div class='tt-badge'>✔ 已加入清單</div></div>",
+                                    f"<div class='tt-card tt-done' style='min-height:66px;'>"
+                                    f"<div class='tt-subj'>{p}｜{rw['科目']}</div>"
+                                    f"<div class='tt-meta'>{rw['班級名稱']}｜{rw['教室/備註']}｜✔ 已加入清單</div></div>",
                                     unsafe_allow_html=True,
                                 )
                             elif wed_ban:
                                 st.markdown(
-                                    f"<div class='tt-card tt-banned'><div class='tt-subj'>{rw['科目']}</div>"
-                                    f"<div class='tt-meta'>{rw['班級名稱']}｜{rw['教室/備註']}</div>"
-                                    f"<div class='tt-badge'>⛔ 週三下午禁調</div>{past_tag}</div>",
+                                    f"<div class='tt-card tt-banned' style='min-height:66px;'>"
+                                    f"<div class='tt-subj'>{p}｜{rw['科目']}</div>"
+                                    f"<div class='tt-meta'>{rw['班級名稱']}｜{rw['教室/備註']}｜⛔ 週三下午禁調{past_tag}</div></div>",
                                     unsafe_allow_html=True,
                                 )
-                                if st.button("強行選這節請假", key=f"pick_orig_ban_{teacher_a}_{d}_{p}_{rw['班級名稱']}", use_container_width=True):
+                                if st.button(f"強行選 {p} 請假", key=f"m_pick_orig_ban_{teacher_a}_{d}_{p}_{rw['班級名稱']}", use_container_width=True):
                                     show_swap_dialog(df_total, teacher_a, rw, orig_date, tgt_week_date)
                             else:
                                 st.markdown(
-                                    f"<div class='tt-card tt-normal'><div class='tt-subj'>{rw['科目']}</div>"
-                                    f"<div class='tt-meta'>{rw['班級名稱']}｜{rw['教室/備註']}</div>{past_tag}</div>",
+                                    f"<div class='tt-card tt-normal' style='min-height:66px;'>"
+                                    f"<div class='tt-subj'>{p}｜{rw['科目']}</div>"
+                                    f"<div class='tt-meta'>{rw['班級名稱']}｜{rw['教室/備註']}{past_tag}</div></div>",
                                     unsafe_allow_html=True,
                                 )
-                                if st.button("選這節請假", key=f"pick_orig_{teacher_a}_{d}_{p}_{rw['班級名稱']}", use_container_width=True):
+                                if st.button(f"選 {p} 請假", key=f"m_pick_orig_{teacher_a}_{d}_{p}_{rw['班級名稱']}", use_container_width=True):
                                     show_swap_dialog(df_total, teacher_a, rw, orig_date, tgt_week_date)
+            else:
+                hdr_orig = st.columns([0.85] + [2] * 5)
+                hdr_orig[0].markdown("**節次**")
+                for di, d in enumerate(DAYS):
+                    d_date = calc_date_in_week(orig_date, d)
+                    hdr_orig[di + 1].markdown(
+                        f"<div style='text-align:center;font-weight:700;'>星期{d}<br><span style='font-weight:400;color:#57606a;'>({d_date.month}/{d_date.day})</span></div>",
+                        unsafe_allow_html=True,
+                    )
 
-    # ---------- 待印清單：直接列印、Word 下載、直接寄信 ----------
+                for p in PERIODS:
+                    if p == "第五節":
+                        render_noon_line()
+                    row_orig = st.columns([0.85] + [2] * 5)
+                    row_orig[0].markdown(
+                        f"<div style='padding-top:28px;font-weight:700;text-align:center;'>{p}</div>",
+                        unsafe_allow_html=True,
+                    )
+                    for di, d in enumerate(DAYS):
+                        d_date = calc_date_in_week(orig_date, d)
+                        cell_df = df_a_all[(df_a_all["星期"] == d) & (df_a_all["節次"] == p)]
+                        with row_orig[di + 1]:
+                            if len(cell_df) == 0:
+                                st.markdown("<div class='tt-card tt-empty'><div class='tt-meta'>無排課</div></div>", unsafe_allow_html=True)
+                            else:
+                                rw = cell_df.iloc[0]
+                                already_added = is_orig_in_cart(d_date, d, p)
+                                wed_ban = is_wed_afternoon_banned(d, p)
+                                orig_past = is_lesson_in_past(d_date, p)
+                                past_tag = "<div class='tt-badge' style='color:#cf222e;'>⏰ 已過期</div>" if orig_past else ""
+
+                                if already_added:
+                                    st.markdown(
+                                        f"<div class='tt-card tt-done'><div class='tt-subj'>{rw['科目']}</div>"
+                                        f"<div class='tt-meta'>{rw['班級名稱']}｜{rw['教室/備註']}</div>"
+                                        f"<div class='tt-badge'>✔ 已加入清單</div></div>",
+                                        unsafe_allow_html=True,
+                                    )
+                                elif wed_ban:
+                                    st.markdown(
+                                        f"<div class='tt-card tt-banned'><div class='tt-subj'>{rw['科目']}</div>"
+                                        f"<div class='tt-meta'>{rw['班級名稱']}｜{rw['教室/備註']}</div>"
+                                        f"<div class='tt-badge'>⛔ 週三下午禁調</div>{past_tag}</div>",
+                                        unsafe_allow_html=True,
+                                    )
+                                    if st.button("強行選這節請假", key=f"pick_orig_ban_{teacher_a}_{d}_{p}_{rw['班級名稱']}", use_container_width=True):
+                                        show_swap_dialog(df_total, teacher_a, rw, orig_date, tgt_week_date)
+                                else:
+                                    st.markdown(
+                                        f"<div class='tt-card tt-normal'><div class='tt-subj'>{rw['科目']}</div>"
+                                        f"<div class='tt-meta'>{rw['班級名稱']}｜{rw['教室/備註']}</div>{past_tag}</div>",
+                                        unsafe_allow_html=True,
+                                    )
+                                    if st.button("選這節請假", key=f"pick_orig_{teacher_a}_{d}_{p}_{rw['班級名稱']}", use_container_width=True):
+                                        show_swap_dialog(df_total, teacher_a, rw, orig_date, tgt_week_date)
+
+    # ---------- 待印清單：直接列印、Word 下載 ----------
     st.divider()
     st.subheader(f"📋 調代課單待印清單（目前共 {len(st.session_state.swap_cart)} 筆）")
+    st.caption("📌 系統會自動依「原課程日期與節次」由小到大排序；每張單據固定 5 節，超過 5 節（如 6 節）將自動拆分為兩張。")
 
     fc1, fc2, fc3, fc4 = st.columns([1.2, 1.5, 1, 1])
     with fc1:
@@ -1522,6 +1563,7 @@ with tab_swap:
         leave_end = st.date_input("請假迄日", value=orig_date)
 
     if st.session_state.swap_cart:
+        st.session_state.swap_cart = sort_swap_items(st.session_state.swap_cart)
         for idx, item in enumerate(st.session_state.swap_cart):
             rc1, rc2 = st.columns([5, 1])
             tag = "強行／未勾選" if item.get("force_swap") else item["swap_type"]
@@ -1572,52 +1614,6 @@ with tab_swap:
             if st.button("🧹 清空清單", use_container_width=True):
                 st.session_state.swap_cart = []
                 st.rerun()
-
-        # ---------- 方案 B：直接寄送含 Word 附件之信件 ----------
-        with st.expander("📧 直接寄送調代課單至信箱（含 Word 附件）", expanded=False):
-            ec1, ec2 = st.columns([3, 1])
-            with ec1:
-                to_email = st.text_input(
-                    "收件人信箱（教學組或教師本人）",
-                    value="t1112@djsh.tc.edu.tw",
-                    key="mail_to_input",
-                )
-            with ec2:
-                st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
-                send_clicked = st.button("📨 立即寄出", type="primary", use_container_width=True)
-
-            if send_clicked:
-                if not to_email.strip() or "@" not in to_email:
-                    st.error("請輸入有效的電子信箱地址。")
-                else:
-                    summary_lines = [
-                        f"臺中市立大甲高中 教師調代課單通知",
-                        f"請假教師：{form_teacher or '請假教師'}",
-                        f"假別：{leave_type}",
-                        f"請假日期：{leave_start} 至 {leave_end}",
-                        "",
-                        "調代課明細：",
-                    ]
-                    for i, it in enumerate(st.session_state.swap_cart, 1):
-                        t_lbl = "強行／未勾選" if it.get("force_swap") else it["swap_type"]
-                        summary_lines.append(
-                            f"{i}. [{t_lbl}] 原：{it['orig_date'].month}/{it['orig_date'].day}({it['orig_day']}) "
-                            f"{it['orig_period']} {it['orig_class']} {it['orig_subject']} "
-                            f"→ 調/代：{it['tgt_date'].month}/{it['tgt_date'].day}({it['tgt_day']}) "
-                            f"{it['tgt_period']} {it['tgt_class']} {it['tgt_subject']}"
-                        )
-                    summary_lines.append("\n詳細表格請見附件 Word 檔案。")
-                    ok, msg = send_email_with_docx(
-                        to_email=to_email.strip(),
-                        subject=f"【調代課單】{form_teacher or '教師'}（{leave_start} {leave_type}）",
-                        body_text="\n".join(summary_lines),
-                        docx_bytes=docx_bytes,
-                        filename=docx_filename,
-                    )
-                    if ok:
-                        st.success(msg)
-                    else:
-                        st.error(msg)
     else:
         st.info("請先選擇教師與課程，再點選上方課表按鈕加入調代課單清單。")
 
@@ -1658,7 +1654,12 @@ with tab_class:
 # ---------- 頁面底部警語與創作者聯絡資訊 ----------
 st.markdown(
     """
-    <div class='footer-warning'>⚠️ 調代課僅供參考，仍依教學組為準。</div>
+    <div class='footer-warning'>
+        ⚠️ 調代課僅供參考，正式課務與規定仍依教學組為準。<br>
+        <span style='font-size:0.92em;font-weight:500;'>
+            💡 本系統由衛生組基於資訊興趣開發，方便同仁輔助使用，非教學組官方系統。
+        </span>
+    </div>
     <div class='footer-credit'>
         創作者：<strong>余鼎元</strong> ｜ 有問題可以跟我聯絡：<a href='mailto:t1112@djsh.tc.edu.tw'>t1112@djsh.tc.edu.tw</a>
     </div>
