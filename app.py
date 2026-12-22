@@ -610,6 +610,10 @@ if "swap_cart" not in st.session_state:
     st.session_state.swap_cart = []
 if "swap_alert" not in st.session_state:
     st.session_state.swap_alert = None
+if "selected_orig_lbl" not in st.session_state:
+    st.session_state.selected_orig_lbl = "請選擇"
+if "last_teacher_a" not in st.session_state:
+    st.session_state.last_teacher_a = "請選擇"
 
 # ---------- 主標題與即時跳動時鐘 ----------
 now_tw = datetime.now(TW_TZ)
@@ -781,6 +785,11 @@ with tab_swap:
             key="swap_tgt_week_date",
         )
 
+    # 若更換教師，重置已選的原課程為「請選擇」
+    if teacher_a != st.session_state.last_teacher_a:
+        st.session_state.last_teacher_a = teacher_a
+        st.session_state.selected_orig_lbl = "請選擇"
+
     if teacher_a == "請選擇":
         st.info("👆 請先在上方選擇「請假教師（原教師）」。")
     else:
@@ -803,14 +812,103 @@ with tab_swap:
         if len(lesson_options) == 1:
             st.info(f"目前查無「{teacher_a}」的排課資料。")
         else:
-            sel_lbl = st.selectbox(
-                "點選您要調出的原課程（已依星期與節次排序）：",
-                lesson_options,
-                index=0,
-            )
+            # 確保 session_state 的值在合法選項內
+            if st.session_state.selected_orig_lbl not in lesson_options:
+                st.session_state.selected_orig_lbl = "請選擇"
 
+            # ---------- 步驟一：可從「下拉選單」或「下方週課表圖示」選擇要請假的課程 ----------
+            sel_idx = lesson_options.index(st.session_state.selected_orig_lbl)
+            picked_lbl = st.selectbox(
+                "步驟 1：選擇您要請假／調出的原課程（可從下拉選單選，或直接點下方課表按鈕）：",
+                lesson_options,
+                index=sel_idx,
+            )
+            if picked_lbl != st.session_state.selected_orig_lbl:
+                st.session_state.selected_orig_lbl = picked_lbl
+                st.rerun()
+
+            # 顯示「請假教師個人週課表」供圖示化直接點選
+            with st.expander(
+                f"🗓️ 用圖示點選 **{teacher_a}** 老師要請假的課程"
+                + (
+                    ""
+                    if st.session_state.selected_orig_lbl == "請選擇"
+                    else f"（目前已選：{st.session_state.selected_orig_lbl}）"
+                ),
+                expanded=(st.session_state.selected_orig_lbl == "請選擇"),
+            ):
+                hdr_orig = st.columns([0.85] + [2] * 5)
+                hdr_orig[0].markdown("**節次**")
+                for di, d in enumerate(DAYS):
+                    d_date = calc_date_in_week(orig_date, d)
+                    hdr_orig[di + 1].markdown(
+                        f"<div style='text-align:center;font-weight:700;'>星期{d}<br><span style='font-weight:400;color:#57606a;'>({d_date.month}/{d_date.day})</span></div>",
+                        unsafe_allow_html=True,
+                    )
+
+                for p in PERIODS:
+                    if p == "第五節":
+                        render_noon_line()
+                    row_orig = st.columns([0.85] + [2] * 5)
+                    row_orig[0].markdown(
+                        f"<div style='padding-top:28px;font-weight:700;text-align:center;'>{p}</div>",
+                        unsafe_allow_html=True,
+                    )
+                    for di, d in enumerate(DAYS):
+                        cell_df = df_a_all[
+                            (df_a_all["星期"] == d) & (df_a_all["節次"] == p)
+                        ]
+                        with row_orig[di + 1]:
+                            if len(cell_df) == 0:
+                                st.markdown(
+                                    "<div class='tt-card tt-empty'><div class='tt-meta'>無排課</div></div>",
+                                    unsafe_allow_html=True,
+                                )
+                            else:
+                                rw = cell_df.iloc[0]
+                                card_lbl = f"星期{rw['星期']} {rw['節次']}｜{rw['班級名稱']} {rw['科目']}"
+                                is_selected = (
+                                    card_lbl == st.session_state.selected_orig_lbl
+                                )
+                                wed_ban = is_wed_afternoon_banned(d, p)
+
+                                if is_selected:
+                                    st.markdown(
+                                        f"<div class='tt-card tt-blue'>"
+                                        f"<div class='tt-subj'>{rw['科目']}</div>"
+                                        f"<div class='tt-meta'>{rw['班級名稱']}｜{rw['教室/備註']}</div>"
+                                        f"<div class='tt-badge'>■ 已選請假</div>"
+                                        f"</div>",
+                                        unsafe_allow_html=True,
+                                    )
+                                elif wed_ban:
+                                    st.markdown(
+                                        f"<div class='tt-card tt-banned'>"
+                                        f"<div class='tt-subj'>{rw['科目']}</div>"
+                                        f"<div class='tt-meta'>{rw['班級名稱']}｜{rw['教室/備註']}</div>"
+                                        f"<div class='tt-badge'>⛔ 週三下午禁調</div>"
+                                        f"</div>",
+                                        unsafe_allow_html=True,
+                                    )
+                                else:
+                                    st.markdown(
+                                        f"<div class='tt-card tt-normal'>"
+                                        f"<div class='tt-subj'>{rw['科目']}</div>"
+                                        f"<div class='tt-meta'>{rw['班級名稱']}｜{rw['教室/備註']}</div>"
+                                        f"</div>",
+                                        unsafe_allow_html=True,
+                                    )
+                                    if st.button(
+                                        "選這節請假",
+                                        key=f"pick_orig_{teacher_a}_{d}_{p}_{rw['班級名稱']}",
+                                        use_container_width=True,
+                                    ):
+                                        st.session_state.selected_orig_lbl = card_lbl
+                                        st.rerun()
+
+            sel_lbl = st.session_state.selected_orig_lbl
             if sel_lbl == "請選擇":
-                st.info("👆 請先選擇要調出的原課程。")
+                st.info("👆 請先在上方下拉選單或圖示課表中選擇要調出的原課程。")
             else:
                 orig_row = lesson_map[sel_lbl]
                 orig_day = orig_row["星期"]
@@ -825,7 +923,7 @@ with tab_swap:
                     )
 
                 st.markdown(
-                    f"#### 🏫 **{orig_class}** 班級週課表 — "
+                    f"#### 步驟 2：點選 **{orig_class}** 班級週課表進行對調 — "
                     f"原課程：**{actual_orig_date.month}/{actual_orig_date.day} (星期{orig_day}) {orig_period}**"
                 )
                 st.caption(
