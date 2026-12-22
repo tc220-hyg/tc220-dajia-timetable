@@ -76,6 +76,43 @@ st.markdown(
         font-family: {FONT_CSS_MAP[font_choice]} !important;
         font-size: {font_size}px !important;
     }}
+    /* 縮小頁面頂端留白，讓標題真正貼齊上方 */
+    .block-container {{
+        padding-top: 1.5rem !important;
+        padding-bottom: 2rem !important;
+        max-width: 98% !important;
+    }}
+    /* 隱藏頂部預設的空白工具列背景，但保留側邊欄展開按鈕 */
+    header[data-testid="stHeader"] {{
+        background: transparent !important;
+        height: 2.2rem !important;
+    }}
+    /* 滿版標題橫幅樣式 */
+    .hero-banner {{
+        background: linear-gradient(135deg, #0b3c5d 0%, #1d5b79 60%, #0969da 100%);
+        color: #ffffff;
+        padding: 18px 24px;
+        border-radius: 12px;
+        margin-bottom: 14px;
+        box-shadow: 0 4px 12px rgba(9, 105, 218, 0.18);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 10px;
+    }}
+    .hero-title {{
+        font-size: 1.75em;
+        font-weight: 800;
+        letter-spacing: 1px;
+        margin: 0;
+        line-height: 1.3;
+    }}
+    .hero-sub {{
+        font-size: 0.92em;
+        opacity: 0.9;
+        margin-top: 4px;
+    }}
     .tt-card {{
         border-radius: 10px;
         padding: 12px 8px;
@@ -174,8 +211,23 @@ st.markdown(
         border-radius: 8px;
         text-align: center;
         font-weight: 700;
-        font-size: 1.1em;
+        font-size: 1.08em;
         color: #7d4e00;
+    }}
+    .footer-credit {{
+        margin-top: 10px;
+        padding: 10px 14px;
+        text-align: center;
+        font-size: 0.95em;
+        color: #57606a;
+    }}
+    .footer-credit a {{
+        color: #0969da;
+        text-decoration: none;
+        font-weight: 600;
+    }}
+    .footer-credit a:hover {{
+        text-decoration: underline;
     }}
     </style>
     """,
@@ -641,15 +693,25 @@ if "selected_orig_lbl" not in st.session_state:
 if "last_teacher_a" not in st.session_state:
     st.session_state.last_teacher_a = "請選擇"
 
-# ---------- 主標題與即時跳動時鐘 ----------
+# ---------- 置頂滿版標題橫幅與即時跳動時鐘 ----------
 now_tw = datetime.now(TW_TZ)
-st.title("📅 臺中市立大甲高中 115-1 課表查詢與調代課系統")
+st.markdown(
+    """
+    <div class="hero-banner">
+        <div>
+            <div class="hero-title">📅 臺中市立大甲高中 115-1 課表查詢與調代課系統</div>
+            <div class="hero-sub">教學組課務查詢｜個人與班級課表檢視｜調代課單自動產出</div>
+        </div>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 
 components.html(
     """
     <div id="live-clock" style="
         font-family: 'Microsoft JhengHei', sans-serif;
-        font-size: 20px;
+        font-size: 18px;
         font-weight: 700;
         color: #1f2937;
         background: #f0f4f8;
@@ -668,13 +730,13 @@ components.html(
             hour12: false, weekday: 'short'
         };
         const str = new Intl.DateTimeFormat('zh-TW', opts).format(now);
-        document.getElementById('live-clock').innerText = '🕒 現在時間：' + str + '（臺灣時間）｜設計：余鼎元';
+        document.getElementById('live-clock').innerText = '🕒 現在時間：' + str + '（臺灣時間）';
     }
     updateClock();
     setInterval(updateClock, 1000);
     </script>
     """,
-    height=54,
+    height=50,
 )
 
 try:
@@ -736,14 +798,33 @@ def is_orig_in_cart(orig_d: date, orig_day_c: str, orig_p: str) -> bool:
     return False
 
 
+def is_tgt_in_cart(tgt_d: date, tgt_day_c: str, tgt_p: str) -> bool:
+    for existing in st.session_state.swap_cart:
+        if (
+            existing["tgt_date"] == tgt_d
+            and existing["tgt_day"] == tgt_day_c
+            and existing["tgt_period"] == tgt_p
+        ):
+            return True
+    return False
+
+
 def try_add_swap(item: dict):
-    """檢查同一節課是否已經被新增過，避免重複選擇多門課程。"""
+    """檢查原課程與目標對調時間是否重複，避免老師選到相同的時間。"""
     if is_orig_in_cart(item["orig_date"], item["orig_day"], item["orig_period"]):
         st.session_state.swap_alert = (
             "error",
             f"❌ 無法重複新增：{item['orig_date'].month}/{item['orig_date'].day} "
             f"星期{item['orig_day']} {item['orig_period']} 已經在調代課清單中！"
             "同一節課不可選擇多門課程，請先移除舊項目後再選。",
+        )
+        return False
+
+    if is_tgt_in_cart(item["tgt_date"], item["tgt_day"], item["tgt_period"]):
+        st.session_state.swap_alert = (
+            "warning",
+            f"⚠️ 重複選擇相同時間！您要調入的 {item['tgt_date'].month}/{item['tgt_date'].day} "
+            f"星期{item['tgt_day']} {item['tgt_period']} 已經被選過了，請變更其他時間！",
         )
         return False
 
@@ -827,12 +908,14 @@ def show_swap_dialog(
             wed_banned = is_wed_afternoon_banned(d, p) or is_wed_afternoon_banned(
                 orig_day, orig_period
             )
+            tgt_dup = is_tgt_in_cart(cell_tgt_date, d, p)
 
             with row_cols[di + 1]:
                 if len(cell_df) == 0:
                     if wed_banned:
+                        dup_note = "｜已選過此時間" if tgt_dup else ""
                         st.markdown(
-                            "<div class='tt-card tt-banned'><div class='tt-meta'>無排課</div><div class='tt-badge'>⛔ 週三下午禁調</div></div>",
+                            f"<div class='tt-card tt-banned'><div class='tt-meta'>無排課</div><div class='tt-badge'>⛔ 週三下午禁調{dup_note}</div></div>",
                             unsafe_allow_html=True,
                         )
                         btn_lbl, key_pfx = "強行調課", "dlg_empty_ban"
@@ -842,8 +925,13 @@ def show_swap_dialog(
                             if diff_p8
                             else ""
                         )
+                        dup_badge = (
+                            "<div class='tt-badge' style='color:#cf222e;'>⚠️ 已選過此時間</div>"
+                            if tgt_dup
+                            else ""
+                        )
                         st.markdown(
-                            f"<div class='tt-card tt-empty'><div class='tt-meta'>無排課</div>{p8_badge}</div>",
+                            f"<div class='tt-card tt-empty'><div class='tt-meta'>無排課</div>{p8_badge}{dup_badge}</div>",
                             unsafe_allow_html=True,
                         )
                         btn_lbl, key_pfx = "強行選這節", "dlg_empty"
@@ -884,8 +972,9 @@ def show_swap_dialog(
                             unsafe_allow_html=True,
                         )
                     elif wed_banned:
+                        dup_note = "｜已選過此時間" if tgt_dup else ""
                         st.markdown(
-                            f"<div class='tt-card tt-banned'><div class='tt-subj'>{subj}</div><div class='tt-meta'>{other_t}</div><div class='tt-badge'>⛔ 週三下午禁調</div></div>",
+                            f"<div class='tt-card tt-banned'><div class='tt-subj'>{subj}</div><div class='tt-meta'>{other_t}</div><div class='tt-badge'>⛔ 週三下午禁調{dup_note}</div></div>",
                             unsafe_allow_html=True,
                         )
                         if st.button(
@@ -923,6 +1012,7 @@ def show_swap_dialog(
                             > 0
                         )
 
+                        dup_note = "｜已選過此時間" if tgt_dup else ""
                         if a_busy or b_busy:
                             reason = (
                                 "雙方皆衝堂"
@@ -935,19 +1025,19 @@ def show_swap_dialog(
                             )
                             p8_tag = "｜鐘點費不同" if diff_p8 else ""
                             st.markdown(
-                                f"<div class='tt-card tt-red'><div class='tt-subj'>{subj}</div><div class='tt-meta'>{other_t}</div><div class='tt-badge'>✕ {reason}{p8_tag}</div></div>",
+                                f"<div class='tt-card tt-red'><div class='tt-subj'>{subj}</div><div class='tt-meta'>{other_t}</div><div class='tt-badge'>✕ {reason}{p8_tag}{dup_note}</div></div>",
                                 unsafe_allow_html=True,
                             )
                             btn_lbl, swap_t, is_force = "強行調課", "強行", True
                         elif diff_p8:
                             st.markdown(
-                                f"<div class='tt-card tt-warn'><div class='tt-subj'>{subj}</div><div class='tt-meta'>{other_t}</div><div class='tt-badge'>⚠️ 鐘點費不同</div></div>",
+                                f"<div class='tt-card tt-warn'><div class='tt-subj'>{subj}</div><div class='tt-meta'>{other_t}</div><div class='tt-badge'>⚠️ 鐘點費不同{dup_note}</div></div>",
                                 unsafe_allow_html=True,
                             )
                             btn_lbl, swap_t, is_force = "仍選這節", "調課", False
                         else:
                             st.markdown(
-                                f"<div class='tt-card tt-green'><div class='tt-subj'>{subj}</div><div class='tt-meta'>{other_t}</div><div class='tt-badge'>✅ 可調課</div></div>",
+                                f"<div class='tt-card tt-green'><div class='tt-subj'>{subj}</div><div class='tt-meta'>{other_t}</div><div class='tt-badge'>✅ 可調課{dup_note}</div></div>",
                                 unsafe_allow_html=True,
                             )
                             btn_lbl, swap_t, is_force = "選這節", "調課", False
@@ -1287,8 +1377,13 @@ with tab_class:
                         unsafe_allow_html=True,
                     )
 
-# ---------- 頁面底部警語 ----------
+# ---------- 頁面底部警語與創作者聯絡資訊 ----------
 st.markdown(
-    "<div class='footer-warning'>⚠️ 調代課僅供參考，仍依教學組為準。</div>",
+    """
+    <div class='footer-warning'>⚠️ 調代課僅供參考，仍依教學組為準。</div>
+    <div class='footer-credit'>
+        創作者：<strong>余鼎元</strong> ｜ 有問題可以跟我聯絡：<a href='mailto:t1112@djsh.tc.edu.tw'>t1112@djsh.tc.edu.tw</a>
+    </div>
+    """,
     unsafe_allow_html=True,
 )
