@@ -87,7 +87,7 @@ with st.sidebar:
     app_base_url = st.text_input(
         "自訂網站網址（留空會自動偵測）",
         value="",
-        placeholder="例如：https://djsh-swap.streamlit.app",
+        placeholder="例如：https://tc220-dajia-timetable.streamlit.app",
     )
 
 FONT_CSS_MAP = {
@@ -1227,39 +1227,42 @@ if query_id:
             st.success("✅ 身分驗證通過！請於下方框內簽名。")
             st.markdown("##### ✍️ 步驟 2：手寫簽名（滑鼠或手機觸控皆可）")
             canvas = st_canvas(
-                stroke_width=3,
+                stroke_width=4,
                 stroke_color="#000000",
                 background_color="#FFFFFF",
-                height=140,
-                width=380,
+                height=150,
+                width=360,
                 drawing_mode="freedraw",
+                update_streamlit=True,
                 key=f"sig_canvas_{row_idx}",
             )
             if st.button(f"✅ 確認同意並送出簽名（{target_teacher or '預設簽署'}）", key=f"sig_submit_{row_idx}", type="primary"):
-                try:
-                    img_data = canvas.image_data
-                except Exception:
-                    img_data = None
+                with st.spinner("正在儲存簽名，請稍候..."):
+                    try:
+                        img_data = canvas.image_data
+                    except Exception:
+                        img_data = None
 
-                if img_data is None:
-                    st.warning("⚠️ 您尚未簽名（或畫布尚未同步），請在白色框內簽名後再按送出。")
-                else:
-                    # 檢查非白色像素（RGB < 240）是否超過 20 點，避免細筆畫被誤判為空白
-                    rgb = img_data[:, :, :3]
-                    drawn_pixels = ((rgb[:, :, 0] < 240) | (rgb[:, :, 1] < 240) | (rgb[:, :, 2] < 240)).sum()
-                    if drawn_pixels < 20:
-                        st.warning("⚠️ 您尚未簽名！請在白色框內簽名後再送出。")
+                    if img_data is None:
+                        st.warning("⚠️ 畫布尚未同步完成！請在白色框內多劃一筆，停頓 1 秒後再按送出。")
                     else:
-                        b64_sig = canvas_to_base64(img_data)
-                        now_str = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M")
-                        # 更新狀態(R=18)、簽署時間(S=19)、簽名圖Base64(T=20)
-                        ws = get_swap_worksheet()
-                        ws.update_cell(row_idx, 18, "已簽署")
-                        ws.update_cell(row_idx, 19, now_str)
-                        ws.update_cell(row_idx, 20, b64_sig)
-                        load_swap_records.clear()
-                        st.success("🎉 簽署完成！感謝您的協助。")
-                        st.rerun()
+                        rgb = img_data[:, :, :3]
+                        drawn_pixels = ((rgb[:, :, 0] < 240) | (rgb[:, :, 1] < 240) | (rgb[:, :, 2] < 240)).sum()
+                        if drawn_pixels < 15:
+                            st.warning("⚠️ 偵測不到您的簽名！請在白色框內簽名後再送出。")
+                        else:
+                            try:
+                                b64_sig = canvas_to_base64(img_data)
+                                now_str = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M")
+                                ws = get_swap_worksheet()
+                                ws.update_cell(row_idx, 18, "已簽署")
+                                ws.update_cell(row_idx, 19, now_str)
+                                ws.update_cell(row_idx, 20, b64_sig)
+                                load_swap_records.clear()
+                                st.success("🎉 簽署完成！感謝您的協助。（可關閉此分頁）")
+                                st.balloons()
+                            except Exception as e:
+                                st.error(f"❌ 寫入 Google 試算表失敗：{e}")
 
     st.markdown(
         """
@@ -2025,7 +2028,7 @@ with tab_swap:
                         let base = manual;
                         if (!base) {{
                             try {{
-                                base = window.parent.location.origin + window.parent.location.pathname.replace(/\\/$/, "");
+                                base = window.parent.location.origin;
                             }} catch (e) {{
                                 base = window.location.origin;
                             }}
