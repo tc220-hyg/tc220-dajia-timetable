@@ -1,6 +1,14 @@
 import html
+import io
+import datetime
 import pandas as pd
 import streamlit as st
+from docx import Document
+from docx.shared import Pt, Cm
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.enum.table import WD_TABLE_ALIGNMENT, WD_ALIGN_VERTICAL
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
 
 st.set_page_config(page_title="大甲高中 115-1 課表查詢與調課系統", layout="wide")
 
@@ -22,6 +30,121 @@ except Exception:
     st.error("❌ 無法讀取雲端 Google 試算表！請確認試算表共用權限已設為「知道連結的人」→「檢視者」。")
     st.stop()
 
+# 設定 Word 儲存格字型（標楷體/微軟正黑體相容）
+def set_run_font(run, font_name="標楷體", size=11, bold=False):
+    run.font.name = font_name
+    run.font.size = Pt(size)
+    run.bold = bold
+    rPr = run._r.get_or_add_rPr()
+    rFonts = rPr.find(qn("w:rFonts"))
+    if rFonts is None:
+        rFonts = OxmlElement("w:rFonts")
+        rPr.insert(0, rFonts)
+    rFonts.set(qn("w:eastAsia"), font_name)
+
+def set_cell_text(cell, text, size=10, bold=False, align=WD_ALIGN_PARAGRAPH.CENTER):
+    cell.text = ""
+    cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+    p = cell.paragraphs[0]
+    p.alignment = align
+    p.paragraph_format.space_before = Pt(2)
+    p.paragraph_format.space_after = Pt(2)
+    run = p.add_run(text)
+    set_run_font(run, "標楷體", size=size, bold=bold)
+
+# 自動產生「臺中市立大甲高級中等學校 教師調代課單」(.docx)
+def generate_doc(teacher_name, leave_type, date_start, date_end, rows_data):
+    doc = Document()
+    # 設定版面為橫向 A4，方便完整塞進 14 欄位
+    section = doc.sections[0]
+    section.orientation = 1  # LANDSCAPE
+    new_w, new_h = section.page_height, section.page_width
+    section.page_width, section.page_height = new_w, new_h
+    section.top_margin = Cm(1.2)
+    section.bottom_margin = Cm(1.2)
+    section.left_margin = Cm(1.2)
+    section.right_margin = Cm(1.2)
+
+    # 標題
+    p_title = doc.add_paragraph()
+    p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p_title.paragraph_format.space_after = Pt(6)
+    r = p_title.add_run("臺中市立大甲高級中等學校  教師調代課單")
+    set_run_font(r, "標楷體", size=18, bold=True)
+
+    # 姓名與假別
+    leave_marks = {k: ("☑" if k == leave_type else "□") for k in ["事假", "病假", "公假", "其他"]}
+    p_info = doc.add_paragraph()
+    p_info.paragraph_format.space_after = Pt(4)
+    r_info = p_info.add_run(
+        f"姓名：{teacher_name}    假別：{leave_marks['事假']}事假  "
+        f"{leave_marks['病假']}病假  {leave_marks['公假']}公假  {leave_marks['其他']}其他___________"
+    )
+    set_run_font(r_info, "標楷體", size=12)
+
+    # 請假日期（轉民國年）
+    def roc(d):
+        return f"{d.year - 1911} 年 {d.month} 月 {d.day} 日"
+    p_date = doc.add_paragraph()
+    p_date.paragraph_format.space_after = Pt(8)
+    r_date = p_date.add_run(f"請假日期：自 {roc(date_start)} 起至 {roc(date_end)} 止")
+    set_run_font(r_date, "標楷體", size=12)
+
+    # 建立主表格：表頭 2 列 + 資料 5 列 + 教學組列 1 列 = 8 列，共 14 欄
+    table = doc.add_table(rows=8, cols=14)
+    table.style = "Table Grid"
+    table.alignment = WD_TABLE_ALIGNMENT.CENTER
+
+    # 第 0 列：原課 (0..5) / 調代課程 (6..13)
+    table.cell(0, 0).merge(table.cell(0, 5))
+    set_cell_text(table.cell(0, 0), "原 課", size=13, bold=True)
+    table.cell(0, 6).merge(table.cell(0, 13))
+    set_cell_text(table.cell(0, 6), "調代課程", size=13, bold=True)
+
+    # 第 1 列：細項表頭
+    headers = ["月", "日", "星期", "節次", "班級", "科目", "調代課", "月", "日", "星期", "節次", "班級", "科目", "任課教師簽章"]
+    for i, h in enumerate(headers):
+        set_cell_text(table.cell(1, i), h, size=10, bold=True)
+
+    # 設定欄寬（總寬約 27.3 cm）
+    col_widths = [Cm(1.0), Cm(1.0), Cm(1.2), Cm(1.5), Cm(2.0), Cm(2.6), Cm(2.1),
+                  Cm(1.0), Cm(1.0), Cm(1.2), Cm(1.5), Cm(2.0), Cm(2.6), Cm(4.2)]
+    for row in table.rows:
+        for idx, w in enumerate(col_widths):
+            row.cells[idx].width = w
+
+    # 填入資料（共 5 列，沒填滿的保留空白與勾選框）
+    for r_idx in range(5):
+        tr = table.rows[2 + r_idx]
+        tr.height = Cm(1.5)
+        if r_idx < len(rows_data):
+            item = rows_data[r_idx]
+            vals = [
+                item["o_m"], item["o_d"], item["o_w"], item["o_p"], item["o_cls"], item["o_sub"],
+                f"{'☑' if item['mode']=='調課' else '□'}調課\n{'☑' if item['mode']=='代課' else '□'}代課",
+                item["n_m"], item["n_d"], item["n_w"], item["n_p"], item["n_cls"], item["n_sub"],
+                ""
+            ]
+        else:
+            vals = ["", "", "", "", "", "", "□調課\n□代課", "", "", "", "", "", "", ""]
+        for c_idx, val in enumerate(vals):
+            set_cell_text(tr.cells[c_idx], val, size=10)
+
+    # 第 7 列：教學組欄
+    last_row = table.cell(7, 0).merge(table.cell(7, 13))
+    set_cell_text(last_row, "□ 無課務問題       教學組：", size=12, align=WD_ALIGN_PARAGRAPH.LEFT)
+
+    # 注意事項
+    p_note = doc.add_paragraph()
+    p_note.paragraph_format.space_before = Pt(8)
+    rn = p_note.add_run("注意事項：\n1、事假、病假(三日內)及休假者，課務問題請自理，並請任課教師簽名。")
+    set_run_font(rn, "標楷體", size=10)
+
+    buf = io.BytesIO()
+    doc.save(buf)
+    buf.seek(0)
+    return buf
+
 # 產生美觀、不壓縮、支援自動換行的 HTML 週課表
 def render_timetable_html(sub_df, value_cols):
     grid = {p: {d: [] for d in DAYS} for p in PERIODS}
@@ -32,78 +155,37 @@ def render_timetable_html(sub_df, value_cols):
             for idx, c in enumerate(value_cols):
                 if c in row and pd.notna(row[c]) and str(row[c]).strip() != "":
                     val = html.escape(str(row[c]).strip())
-                    if idx == 0:
-                        parts.append(f"<div class='cell-main'>{val}</div>")
-                    else:
-                        parts.append(f"<div class='cell-sub'>{val}</div>")
+                    parts.append(f"<div class='{'cell-main' if idx == 0 else 'cell-sub'}'>{val}</div>")
             if parts:
                 grid[p][d].append("".join(parts))
 
     css = """
     <style>
         .tt-wrap { width: 100%; overflow-x: auto; margin-top: 8px; }
-        .tt-table {
-            width: 100%;
-            border-collapse: collapse;
-            table-layout: fixed;
-            font-family: "Microsoft JhengHei", sans-serif;
-            background-color: #ffffff;
-            color: #1f2937;
-        }
-        .tt-table th, .tt-table td {
-            border: 1px solid #d1d5db;
-            padding: 10px 8px;
-            text-align: center;
-            vertical-align: middle;
-            word-wrap: break-word;
-            line-height: 1.45;
-        }
-        .tt-table th {
-            background-color: #f3f4f6;
-            font-weight: 700;
-            font-size: 15px;
-            color: #111827;
-        }
-        .tt-period {
-            width: 90px;
-            background-color: #f9fafb;
-            font-weight: 600;
-            font-size: 14px;
-            color: #374151;
-        }
-        .tt-cell {
-            min-height: 64px;
-            height: 70px;
-        }
+        .tt-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-family: "Microsoft JhengHei", sans-serif; background-color: #ffffff; color: #1f2937; }
+        .tt-table th, .tt-table td { border: 1px solid #d1d5db; padding: 10px 8px; text-align: center; vertical-align: middle; word-wrap: break-word; line-height: 1.45; }
+        .tt-table th { background-color: #f3f4f6; font-weight: 700; font-size: 15px; color: #111827; }
+        .tt-period { width: 90px; background-color: #f9fafb; font-weight: 600; font-size: 14px; color: #374151; }
+        .tt-cell { min-height: 64px; height: 70px; }
         .tt-cell:hover { background-color: #f0f9ff; }
         .cell-block { margin: 4px 0; }
-        .cell-block + .cell-block {
-            border-top: 1px dashed #d1d5db;
-            padding-top: 6px;
-            margin-top: 6px;
-        }
+        .cell-block + .cell-block { border-top: 1px dashed #d1d5db; padding-top: 6px; margin-top: 6px; }
         .cell-main { font-weight: 700; font-size: 15px; color: #1e3a8a; }
         .cell-sub { font-size: 13px; color: #4b5563; }
     </style>
     """
-
     header = "<tr><th class='tt-period'>節次 \\ 星期</th>" + "".join(f"<th>星期{d}</th>" for d in DAYS) + "</tr>"
     rows_html = []
     for p in PERIODS:
         tds = [f"<td class='tt-period'>{p}</td>"]
         for d in DAYS:
             entries = grid[p][d]
-            if entries:
-                content = "".join(f"<div class='cell-block'>{e}</div>" for e in entries)
-            else:
-                content = ""
+            content = "".join(f"<div class='cell-block'>{e}</div>" for e in entries) if entries else ""
             tds.append(f"<td class='tt-cell'>{content}</td>")
         rows_html.append("<tr>" + "".join(tds) + "</tr>")
 
-    table_html = f"{css}<div class='tt-wrap'><table class='tt-table'><thead>{header}</thead><tbody>{''.join(rows_html)}</tbody></table></div>"
-    st.markdown(table_html, unsafe_allow_html=True)
+    st.markdown(f"{css}<div class='tt-wrap'><table class='tt-table'><thead>{header}</thead><tbody>{''.join(rows_html)}</tbody></table></div>", unsafe_allow_html=True)
 
-# 查詢某位老師在指定時段的所有課程
 def get_courses(name, day, period):
     cond = (
         (df_sched["教師姓名"].astype(str) == name)
@@ -114,12 +196,11 @@ def get_courses(name, day, period):
 
 st.title("📅 臺中市立大甲高中 115-1 課表查詢與調課系統")
 
-# 側邊欄手動重新整理按鈕
 if st.sidebar.button("🔄 立即同步最新課表"):
     st.cache_data.clear()
     st.rerun()
 
-tab1, tab2, tab3 = st.tabs(["👨‍🏫 教師課表查詢", "🏫 班級課表查詢", "🔄 調課衝堂檢測"])
+tab1, tab2, tab3 = st.tabs(["👨‍🏫 教師課表查詢", "🏫 班級課表查詢", "🔄 調課衝堂檢測 & 產單"])
 depts = ["全部"] + sorted(df_teacher["科別"].dropna().astype(str).unique().tolist())
 
 # --- 分頁 1：教師課表查詢 ---
@@ -134,7 +215,6 @@ with tab1:
         f"**{sel_teacher}**（{t_info['科別']}｜{role}） "
         f"總時數：{t_info['總時數']} 基本時數：{t_info['基本時數']} 超鐘點：{t_info['超鐘點']}"
     )
-
     sub = df_sched[df_sched["教師姓名"].astype(str) == sel_teacher]
     render_timetable_html(sub, ["班級名稱", "科目", "教室/備註"])
 
@@ -145,7 +225,7 @@ with tab2:
     sub_c = df_sched[df_sched["班級名稱"].astype(str) == sel_class]
     render_timetable_html(sub_c, ["科目", "教師姓名", "教室/備註"])
 
-# --- 分頁 3：調課衝堂檢測（含科別篩選 + 預設「請選擇」） ---
+# --- 分頁 3：調課衝堂檢測 + 自動產生調代課單 ---
 with tab3:
     col1, col2 = st.columns(2)
     with col1:
@@ -154,6 +234,7 @@ with tab3:
         t_df_A = df_teacher if dept_A == "全部" else df_teacher[df_teacher["科別"].astype(str) == dept_A]
         t_opts_A = ["請選擇"] + sorted(t_df_A["教師姓名"].dropna().astype(str).unique().tolist())
         tA = st.selectbox("原教師 A", t_opts_A, key="tA")
+        date_A = st.date_input("原課程日期", value=datetime.date.today(), key="date_A")
         dA = st.selectbox("原星期", DAYS, key="dA")
         pA = st.selectbox("原節次", PERIODS, key="pA")
 
@@ -167,11 +248,12 @@ with tab3:
                 st.warning("⚠️ 此時段目前為空堂（無課可調）")
 
     with col2:
-        st.subheader("對調課程 B")
+        st.subheader("對調／代課課程 B")
         dept_B = st.selectbox("篩選科別 B", depts, key="dept_B")
         t_df_B = df_teacher if dept_B == "全部" else df_teacher[df_teacher["科別"].astype(str) == dept_B]
         t_opts_B = ["請選擇"] + sorted(t_df_B["教師姓名"].dropna().astype(str).unique().tolist())
         tB = st.selectbox("對調教師 B", t_opts_B, key="tB")
+        date_B = st.date_input("目標課程日期", value=datetime.date.today(), key="date_B")
         dB = st.selectbox("目標星期", DAYS, key="dB")
         pB = st.selectbox("目標節次", PERIODS, key="pB")
 
@@ -184,34 +266,31 @@ with tab3:
             else:
                 st.info("ℹ️ 此時段目前為空堂（將判定為單向調課／代課評估）")
 
-    if st.button("🔍 檢測是否可調課 / 對調", type="primary"):
-        if tA == "請選擇" or tB == "請選擇":
-            st.warning("⚠️ 請先選擇「原教師 A」與「對調教師 B」後再進行檢測！")
-        else:
-            has_A = not courses_A.empty
-            has_B = not courses_B.empty
-            a_busy_at_b = not get_courses(tA, dB, pB).empty
-            b_busy_at_a = not get_courses(tB, dA, pA).empty
+    st.divider()
+    leave_type = st.radio("假別（用於產生調代課單）", ["事假", "病假", "公假", "其他"], horizontal=True)
 
-            # 情況 1：原教師 A 該時段根本沒課
+    # 進行檢測並決定是否顯示下載按鈕
+    can_export = False
+    export_mode = "調課"
+    if tA != "請選擇" and tB != "請選擇":
+        has_A = not courses_A.empty
+        has_B = not courses_B.empty
+        a_busy_at_b = not get_courses(tA, dB, pB).empty
+        b_busy_at_a = not get_courses(tB, dA, pA).empty
+
+        if st.button("🔍 檢測是否可調課 / 對調", type="primary"):
             if not has_A:
                 st.error(f"❌ 無法調課：**{tA}** 在 星期{dA}{pA} 沒有排課，沒有課程可以調動！")
-            # 情況 2：兩人是同一人（單純移課到空堂）
             elif tA == tB:
                 if not a_busy_at_b:
-                    st.success(f"✅ 可以移動課程！**{tA}** 在 星期{dB}{pB} 為空堂，可將 星期{dA}{pA} 的課移過去。（請自行確認班級是否衝堂）")
+                    st.success(f"✅ 可以移動課程！**{tA}** 在 星期{dB}{pB} 為空堂，可將 星期{dA}{pA} 的課移過去。")
                 else:
                     st.error(f"❌ 無法移動：**{tA}** 在 星期{dB}{pB} 已經有課了！")
-            # 情況 3：B 在目標時段沒課（無法雙向對調，但檢查是否可由 B 代課或單向調整）
             elif not has_B:
                 if not b_busy_at_a:
-                    st.warning(
-                        f"⚠️ **{tB}** 在 星期{dB}{pB} 沒有課，因此無法「雙向對調」。\n\n"
-                        f"不過 **{tB}** 在 星期{dA}{pA} 是空堂，若是要請 **{tB} 代課** 是沒有衝堂的！"
-                    )
+                    st.warning(f"⚠️ **{tB}** 在 星期{dB}{pB} 沒有課，但可在 星期{dA}{pA} **代課**（無衝堂）。")
                 else:
                     st.error(f"❌ **{tB}** 在 星期{dB}{pB} 沒有課可對調，且在 星期{dA}{pA} 已有課，無法代課。")
-            # 情況 4：兩人皆有課，進行完整雙向對調衝堂檢查
             else:
                 if not a_busy_at_b and not b_busy_at_a:
                     cls_A = str(courses_A.iloc[0]["班級名稱"]).strip()
@@ -219,7 +298,7 @@ with tab3:
                     if cls_A == cls_B:
                         st.success(f"✅ 完美對調！兩位老師皆為 **{cls_A}** 班，且互換時段後皆無衝堂！")
                     else:
-                        st.success(f"✅ 教師時段可對調！{tA} 與 {tB} 在目標時段皆無衝堂。（⚠️ 注意：兩堂課班級不同，分別為 **{cls_A}** 與 **{cls_B}**）")
+                        st.success(f"✅ 教師時段可對調！（⚠️ 注意：兩堂課班級不同，分別為 **{cls_A}** 與 **{cls_B}**）")
                 else:
                     reasons = []
                     if a_busy_at_b:
@@ -227,3 +306,34 @@ with tab3:
                     if b_busy_at_a:
                         reasons.append(f"{tB} 在星期{dA}{pA}已有課")
                     st.error("❌ 無法對調：" + "；".join(reasons))
+
+        # 只要 A 有課，就開放直接下載調代課單
+        if has_A:
+            cA = courses_A.iloc[0]
+            if has_B and not a_busy_at_b and not b_busy_at_a:
+                cB = courses_B.iloc[0]
+                export_mode = "調課"
+                n_cls, n_sub = str(cB["班級名稱"]).strip(), str(cB["科目"]).strip()
+                can_export = True
+            elif not has_B and not b_busy_at_a:
+                export_mode = "代課"
+                n_cls, n_sub = str(cA["班級名稱"]).strip(), str(cA["科目"]).strip()
+                can_export = True
+
+        if can_export:
+            row_item = {
+                "o_m": str(date_A.month), "o_d": str(date_A.day), "o_w": dA,
+                "o_p": pA.replace("第", "").replace("節", ""),
+                "o_cls": str(cA["班級名稱"]).strip(), "o_sub": str(cA["科目"]).strip(),
+                "mode": export_mode,
+                "n_m": str(date_B.month), "n_d": str(date_B.day), "n_w": dB,
+                "n_p": pB.replace("第", "").replace("節", ""),
+                "n_cls": n_cls, "n_sub": n_sub,
+            }
+            doc_file = generate_doc(tA, leave_type, date_A, date_B, [row_item])
+            st.download_button(
+                label=f"📄 下載 {tA} 教師調代課單（{export_mode}）",
+                data=doc_file,
+                file_name=f"教師調代課單_{tA}_{date_A.month}{date_A.day}.docx",
+                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
