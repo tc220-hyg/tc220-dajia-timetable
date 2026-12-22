@@ -513,7 +513,7 @@ def load_timetable_from_gsheet(sheet_id: str, gid: str):
     return df
 
 
-# ---------- Google 試算表寫入與簽名處理輔助函數 ----------
+# ---------- Google 試算表寫入與快取讀取輔助函數 ----------
 def get_swap_worksheet():
     """使用 Streamlit Secrets 裡存放的 Service Account 連線至「調代課紀錄」工作表。"""
     scopes = ["https://www.googleapis.com/auth/spreadsheets"]
@@ -523,6 +523,13 @@ def get_swap_worksheet():
     client = gspread.authorize(creds)
     sh = client.open_by_key(SHEET_ID)
     return sh.worksheet(SWAP_SHEET_NAME)
+
+
+@st.cache_data(ttl=15)
+def load_swap_records():
+    """快取 15 秒，避免每次操作都打 Google API 導致 429 Quota exceeded 錯誤。"""
+    ws = get_swap_worksheet()
+    return ws.get_all_records()
 
 
 def canvas_to_base64(image_data) -> str:
@@ -1159,10 +1166,9 @@ if query_id:
     st.markdown(f"#### 單號：`{query_id}`")
 
     try:
-        ws = get_swap_worksheet()
-        records = ws.get_all_records()
+        records = load_swap_records()
     except Exception as e:
-        st.error("無法連線至 Google 試算表「調代課紀錄」，請確認 Streamlit Secrets 與工作表權限設定。")
+        st.error("無法連線至 Google 試算表「調代課紀錄」，請稍候 1 分鐘再重試，或確認 Streamlit Secrets 與工作表權限設定。")
         st.code(str(e))
         st.stop()
 
@@ -1195,8 +1201,8 @@ if query_id:
                     pass
             continue
 
-        # ===== 防誤簽機制：核對教師代碼或姓名 =====
-        expected_code = get_teacher_code(df_total, target_teacher)
+        # ===== 防誤簽機制：有教師代碼用代碼，無班級/抓不到老師資料一律輸入 djsh =====
+        expected_code = get_teacher_code(df_total, target_teacher) if target_teacher else ""
         st.markdown("##### 🔒 步驟 1：身分驗證（防止連結傳錯被誤簽）")
         if expected_code:
             user_verify = st.text_input(
@@ -1209,12 +1215,13 @@ if query_id:
                 st.error("❌ 教師代碼不符，請重新確認！")
         else:
             user_verify = st.text_input(
-                f"本筆未查到教師代碼，請完整輸入您的姓名（`{target_teacher}`）以解鎖簽名板：",
-                key=f"verify_name_{row_idx}",
+                "本筆無對應教師資料，請輸入校內預設驗證碼（`djsh`）以解鎖簽名板：",
+                key=f"verify_djsh_{row_idx}",
+                type="password",
             )
-            verified = (user_verify.strip() == target_teacher) if target_teacher else False
+            verified = (user_verify.strip().lower() == "djsh")
             if user_verify and not verified:
-                st.error("❌ 輸入姓名與待簽署教師不符！")
+                st.error("❌ 驗證碼不符，請輸入 `djsh`！")
 
         if verified:
             st.success("✅ 身分驗證通過！請於下方框內簽名。")
@@ -1228,7 +1235,7 @@ if query_id:
                 drawing_mode="freedraw",
                 key=f"sig_canvas_{row_idx}",
             )
-            if st.button(f"✅ 確認同意並送出簽名（{target_teacher}）", key=f"sig_submit_{row_idx}", type="primary"):
+            if st.button(f"✅ 確認同意並送出簽名（{target_teacher or '預設簽署'}）", key=f"sig_submit_{row_idx}", type="primary"):
                 if canvas.image_data is None:
                     st.warning("⚠️ 您尚未簽名！請在白色框內簽名後再送出。")
                 else:
@@ -1241,9 +1248,11 @@ if query_id:
                         b64_sig = canvas_to_base64(canvas.image_data)
                         now_str = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M")
                         # 更新狀態(R=18)、簽署時間(S=19)、簽名圖Base64(T=20)
+                        ws = get_swap_worksheet()
                         ws.update_cell(row_idx, 18, "已簽署")
                         ws.update_cell(row_idx, 19, now_str)
                         ws.update_cell(row_idx, 20, b64_sig)
+                        load_swap_records.clear()
                         st.success("🎉 簽署完成！感謝您的協助。")
                         st.rerun()
 
@@ -1955,6 +1964,7 @@ with tab_swap:
                             "",
                         ])
                     ws.append_rows(rows_to_add)
+                    load_swap_records.clear()
                     st.session_state.last_created_id = new_id
                     st.success(f"🎉 已建立線上簽署單！單號：`{new_id}`")
                 except Exception as e:
@@ -2054,8 +2064,7 @@ with tab_swap:
 
         if do_search and search_id.strip():
             try:
-                ws = get_swap_worksheet()
-                recs = ws.get_all_records()
+                recs = load_swap_records()
                 found = [r for r in recs if str(r.get("單號", "")).strip() == search_id.strip()]
                 if not found:
                     st.warning("查無此單號紀錄。")
