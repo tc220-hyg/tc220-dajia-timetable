@@ -17,10 +17,10 @@ st.set_page_config(
     layout="wide",
 )
 
-# ====== 請在這裡填入你的 Google 試算表 ID ======
+# ====== Google 雲端試算表設定 ======
 SHEET_ID = "18oVgJOtDWjAAFq2uWc-y8qDnzvnmz_NH64piQFgiJus"
 SHEET_GID = "1611919041"
-# ================================================
+# ====================================
 
 PERIODS = [
     "第一節",
@@ -34,6 +34,7 @@ PERIODS = [
 ]
 DAYS = ["一", "二", "三", "四", "五"]
 DAY_TO_NUM = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4}
+PERIOD_TO_NUM = {p: i for i, p in enumerate(PERIODS)}
 PERIOD_SHORT = {
     "第一節": "一",
     "第二節": "二",
@@ -222,11 +223,7 @@ def render_teacher_summary(df_all: pd.DataFrame, teacher_name: str):
     first = sub.iloc[0]
     dept = first.get("科別", "") or "—"
     code = first.get("教師代碼", "") or "—"
-    title = (
-        first.get("身分別", "")
-        or first.get("職稱", "")
-        or "—"
-    )
+    title = first.get("身分別", "") or first.get("職稱", "") or "—"
     total_hours = len(sub)
     overtime_hours = (
         sub["節數類型"].str.contains("超鐘點", na=False).sum()
@@ -717,15 +714,16 @@ def try_add_swap(item: dict):
     st.session_state.swap_cart.append(item)
 
     if (item["orig_period"] == "第八節") != (item["tgt_period"] == "第八節"):
+        extra_msg = "（強行調課，Word 單將維持不勾選）" if item.get("force_swap", False) else ""
         st.session_state.swap_alert = (
             "warning",
             f"⚠️ 鐘點費不同，請注意！已將 星期{item['orig_day']} {item['orig_period']} "
-            f"與 {item['tgt_date'].month}/{item['tgt_date'].day} 星期{item['tgt_day']} {item['tgt_period']} 加入清單。",
+            f"與 {item['tgt_date'].month}/{item['tgt_date'].day} 星期{item['tgt_day']} {item['tgt_period']} 加入清單。{extra_msg}",
         )
     elif item.get("force_swap", False):
         st.session_state.swap_alert = (
             "warning",
-            f"⚠️ 已強行加入：{item['tgt_date'].month}/{item['tgt_date'].day} 星期{item['tgt_day']} {item['tgt_period']}（{item['tgt_subject']}），"
+            f"⚠️ 已強行加入：{item['tgt_date'].month}/{item['tgt_date'].day} 星期{item['tgt_day']} {item['tgt_period']}（{item['tgt_subject'] or '無排課'}），"
             "Word 單上將維持不勾選調課／代課。",
         )
     else:
@@ -786,11 +784,15 @@ with tab_swap:
     if teacher_a == "請選擇":
         st.info("👆 請先在上方選擇「請假教師（原教師）」。")
     else:
-        # 顯示老師的職稱、總時數、超鐘數
         render_teacher_summary(df_total, teacher_a)
 
-        df_a_all = df_total[df_total["教師姓名"] == teacher_a]
-        lesson_options = []
+        # 依「星期」優先、「節次」次要進行排序
+        df_a_all = df_total[df_total["教師姓名"] == teacher_a].copy()
+        df_a_all["_day_ord"] = df_a_all["星期"].map(DAY_TO_NUM).fillna(99)
+        df_a_all["_period_ord"] = df_a_all["節次"].map(PERIOD_TO_NUM).fillna(99)
+        df_a_all = df_a_all.sort_values(by=["_day_ord", "_period_ord"])
+
+        lesson_options = ["請選擇"]
         lesson_map = {}
         for _, row in df_a_all.iterrows():
             lbl = f"星期{row['星期']} {row['節次']}｜{row['班級名稱']} {row['科目']}"
@@ -798,130 +800,92 @@ with tab_swap:
                 lesson_options.append(lbl)
                 lesson_map[lbl] = row
 
-        if not lesson_options:
+        if len(lesson_options) == 1:
             st.info(f"目前查無「{teacher_a}」的排課資料。")
         else:
             sel_lbl = st.selectbox(
-                "點選您要調出的原課程（選定後下方會自動顯示該班級的紅綠燈週課表）：",
+                "點選您要調出的原課程（已依星期與節次排序）：",
                 lesson_options,
                 index=0,
             )
-            orig_row = lesson_map[sel_lbl]
-            orig_day = orig_row["星期"]
-            orig_period = orig_row["節次"]
-            orig_class = orig_row["班級名稱"]
-            orig_subject = orig_row["科目"]
-            actual_orig_date = calc_date_in_week(orig_date, orig_day)
 
-            if is_wed_afternoon_banned(orig_day, orig_period):
-                st.error(
-                    f"⛔ 注意：您選擇的原課程（星期三 {orig_period}）屬於**禮拜三下午第 6、7 節，依規定不可調課！**"
+            if sel_lbl == "請選擇":
+                st.info("👆 請先選擇要調出的原課程。")
+            else:
+                orig_row = lesson_map[sel_lbl]
+                orig_day = orig_row["星期"]
+                orig_period = orig_row["節次"]
+                orig_class = orig_row["班級名稱"]
+                orig_subject = orig_row["科目"]
+                actual_orig_date = calc_date_in_week(orig_date, orig_day)
+
+                if is_wed_afternoon_banned(orig_day, orig_period):
+                    st.error(
+                        f"⛔ 注意：您選擇的原課程（星期三 {orig_period}）屬於**禮拜三下午第 6、7 節，依規定不可調課！**"
+                    )
+
+                st.markdown(
+                    f"#### 🏫 **{orig_class}** 班級週課表 — "
+                    f"原課程：**{actual_orig_date.month}/{actual_orig_date.day} (星期{orig_day}) {orig_period}**"
+                )
+                st.caption(
+                    "🔵 藍色：原課程 🟢 綠色：可調課 🟡 黃色：第八節鐘點費不同 🔴 紅色：衝堂（可強行調課） ⬜ 虛線：無排課（可強行選這節） ⛔ 灰色：週三下午 6、7 節禁調"
                 )
 
-            st.markdown(
-                f"#### 🏫 **{orig_class}** 班級週課表 — "
-                f"原課程：**{actual_orig_date.month}/{actual_orig_date.day} (星期{orig_day}) {orig_period}**"
-            )
-            st.caption(
-                "🔵 藍色：原課程 🟢 綠色：可調課 🟡 黃色：第八節鐘點費不同 🔴 紅色：衝堂（可強行調課） ⛔ 灰色：週三下午 6、7 節禁調"
-            )
+                df_cls = df_total[df_total["班級名稱"] == orig_class]
 
-            df_cls = df_total[df_total["班級名稱"] == orig_class]
-
-            hdr_cols = st.columns([0.85] + [2] * 5)
-            hdr_cols[0].markdown("**節次**")
-            for di, d in enumerate(DAYS):
-                d_date = calc_date_in_week(tgt_week_date, d)
-                hdr_cols[di + 1].markdown(
-                    f"<div style='text-align:center;font-weight:700;'>星期{d}<br><span style='font-weight:400;color:#57606a;'>({d_date.month}/{d_date.day})</span></div>",
-                    unsafe_allow_html=True,
-                )
-
-            for p_idx, p in enumerate(PERIODS):
-                # 在第四節與第五節中間加上粗線（橫跨中午）
-                if p == "第五節":
-                    render_noon_line()
-
-                row_cols = st.columns([0.85] + [2] * 5)
-                row_cols[0].markdown(
-                    f"<div style='padding-top:28px;font-weight:700;text-align:center;'>{p}</div>",
-                    unsafe_allow_html=True,
-                )
+                hdr_cols = st.columns([0.85] + [2] * 5)
+                hdr_cols[0].markdown("**節次**")
                 for di, d in enumerate(DAYS):
-                    cell_tgt_date = calc_date_in_week(tgt_week_date, d)
-                    cell_df = df_cls[(df_cls["星期"] == d) & (df_cls["節次"] == p)]
-                    with row_cols[di + 1]:
-                        if len(cell_df) == 0:
-                            st.markdown(
-                                "<div class='tt-card tt-empty'><div class='tt-meta'>無排課</div></div>",
-                                unsafe_allow_html=True,
-                            )
-                        else:
-                            r = cell_df.iloc[0]
-                            subj = r["科目"]
-                            other_t = r["教師姓名"]
-                            is_orig = (
-                                cell_tgt_date == actual_orig_date
-                                and p == orig_period
-                            )
-                            diff_p8 = (orig_period == "第八節") != (p == "第八節")
-                            wed_banned = is_wed_afternoon_banned(d, p) or is_wed_afternoon_banned(
-                                orig_day, orig_period
-                            )
+                    d_date = calc_date_in_week(tgt_week_date, d)
+                    hdr_cols[di + 1].markdown(
+                        f"<div style='text-align:center;font-weight:700;'>星期{d}<br><span style='font-weight:400;color:#57606a;'>({d_date.month}/{d_date.day})</span></div>",
+                        unsafe_allow_html=True,
+                    )
 
-                            if is_orig:
-                                st.markdown(
-                                    f"<div class='tt-card tt-blue'>"
-                                    f"<div class='tt-subj'>{subj}</div>"
-                                    f"<div class='tt-meta'>{other_t}</div>"
-                                    f"<div class='tt-badge'>■ 原課程</div>"
-                                    f"</div>",
-                                    unsafe_allow_html=True,
-                                )
-                            elif wed_banned:
-                                st.markdown(
-                                    f"<div class='tt-card tt-banned'>"
-                                    f"<div class='tt-subj'>{subj}</div>"
-                                    f"<div class='tt-meta'>{other_t}</div>"
-                                    f"<div class='tt-badge'>⛔ 週三下午禁調</div>"
-                                    f"</div>",
-                                    unsafe_allow_html=True,
-                                )
-                            else:
-                                a_busy = (
-                                    len(find_teacher_lessons(df_total, teacher_a, d, p)) > 0
-                                )
-                                b_busy = (
-                                    len(
-                                        find_teacher_lessons(
-                                            df_total, other_t, orig_day, orig_period
-                                        )
-                                    )
-                                    > 0
-                                )
+                for p in PERIODS:
+                    if p == "第五節":
+                        render_noon_line()
 
-                                if a_busy or b_busy:
-                                    reason = (
-                                        "雙方皆衝堂"
-                                        if (a_busy and b_busy)
-                                        else (
-                                            f"{other_t}原時段有課"
-                                            if b_busy
-                                            else f"{teacher_a}該節有課"
-                                        )
-                                    )
-                                    p8_tag = "｜鐘點費不同" if diff_p8 else ""
+                    row_cols = st.columns([0.85] + [2] * 5)
+                    row_cols[0].markdown(
+                        f"<div style='padding-top:28px;font-weight:700;text-align:center;'>{p}</div>",
+                        unsafe_allow_html=True,
+                    )
+                    for di, d in enumerate(DAYS):
+                        cell_tgt_date = calc_date_in_week(tgt_week_date, d)
+                        cell_df = df_cls[(df_cls["星期"] == d) & (df_cls["節次"] == p)]
+                        diff_p8 = (orig_period == "第八節") != (p == "第八節")
+                        wed_banned = is_wed_afternoon_banned(d, p) or is_wed_afternoon_banned(
+                            orig_day, orig_period
+                        )
+
+                        with row_cols[di + 1]:
+                            if len(cell_df) == 0:
+                                if wed_banned:
                                     st.markdown(
-                                        f"<div class='tt-card tt-red'>"
-                                        f"<div class='tt-subj'>{subj}</div>"
-                                        f"<div class='tt-meta'>{other_t}</div>"
-                                        f"<div class='tt-badge'>✕ {reason}{p8_tag}</div>"
+                                        "<div class='tt-card tt-banned'>"
+                                        "<div class='tt-meta'>無排課</div>"
+                                        "<div class='tt-badge'>⛔ 週三下午禁調</div>"
+                                        "</div>",
+                                        unsafe_allow_html=True,
+                                    )
+                                else:
+                                    p8_badge = (
+                                        "<div class='tt-badge' style='color:#9a6700;'>⚠️ 鐘點費不同</div>"
+                                        if diff_p8
+                                        else ""
+                                    )
+                                    st.markdown(
+                                        f"<div class='tt-card tt-empty'>"
+                                        f"<div class='tt-meta'>無排課</div>"
+                                        f"{p8_badge}"
                                         f"</div>",
                                         unsafe_allow_html=True,
                                     )
                                     if st.button(
-                                        "強行調課",
-                                        key=f"force_{orig_class}_{d}_{p}_{other_t}",
+                                        "強行選這節",
+                                        key=f"force_empty_{orig_class}_{d}_{p}",
                                         use_container_width=True,
                                     ):
                                         try_add_swap(
@@ -937,72 +901,153 @@ with tab_swap:
                                                 "tgt_day": d,
                                                 "tgt_period": p,
                                                 "tgt_class": orig_class,
-                                                "tgt_subject": subj,
+                                                "tgt_subject": "（空堂強行調課）",
                                             }
                                         )
                                         st.rerun()
-                                elif diff_p8:
+                            else:
+                                r = cell_df.iloc[0]
+                                subj = r["科目"]
+                                other_t = r["教師姓名"]
+                                is_orig = (
+                                    cell_tgt_date == actual_orig_date
+                                    and p == orig_period
+                                )
+
+                                if is_orig:
                                     st.markdown(
-                                        f"<div class='tt-card tt-warn'>"
+                                        f"<div class='tt-card tt-blue'>"
                                         f"<div class='tt-subj'>{subj}</div>"
                                         f"<div class='tt-meta'>{other_t}</div>"
-                                        f"<div class='tt-badge'>⚠️ 鐘點費不同</div>"
+                                        f"<div class='tt-badge'>■ 原課程</div>"
                                         f"</div>",
                                         unsafe_allow_html=True,
                                     )
-                                    if st.button(
-                                        "仍選這節",
-                                        key=f"pick_p8_{orig_class}_{d}_{p}_{other_t}",
-                                        use_container_width=True,
-                                    ):
-                                        try_add_swap(
-                                            {
-                                                "swap_type": "調課",
-                                                "force_swap": False,
-                                                "orig_date": actual_orig_date,
-                                                "orig_day": orig_day,
-                                                "orig_period": orig_period,
-                                                "orig_class": orig_class,
-                                                "orig_subject": orig_subject,
-                                                "tgt_date": cell_tgt_date,
-                                                "tgt_day": d,
-                                                "tgt_period": p,
-                                                "tgt_class": orig_class,
-                                                "tgt_subject": subj,
-                                            }
-                                        )
-                                        st.rerun()
+                                elif wed_banned:
+                                    st.markdown(
+                                        f"<div class='tt-card tt-banned'>"
+                                        f"<div class='tt-subj'>{subj}</div>"
+                                        f"<div class='tt-meta'>{other_t}</div>"
+                                        f"<div class='tt-badge'>⛔ 週三下午禁調</div>"
+                                        f"</div>",
+                                        unsafe_allow_html=True,
+                                    )
                                 else:
-                                    st.markdown(
-                                        f"<div class='tt-card tt-green'>"
-                                        f"<div class='tt-subj'>{subj}</div>"
-                                        f"<div class='tt-meta'>{other_t}</div>"
-                                        f"<div class='tt-badge'>✅ 可調課</div>"
-                                        f"</div>",
-                                        unsafe_allow_html=True,
+                                    a_busy = (
+                                        len(find_teacher_lessons(df_total, teacher_a, d, p)) > 0
                                     )
-                                    if st.button(
-                                        "選這節",
-                                        key=f"pick_{orig_class}_{d}_{p}_{other_t}",
-                                        use_container_width=True,
-                                    ):
-                                        try_add_swap(
-                                            {
-                                                "swap_type": "調課",
-                                                "force_swap": False,
-                                                "orig_date": actual_orig_date,
-                                                "orig_day": orig_day,
-                                                "orig_period": orig_period,
-                                                "orig_class": orig_class,
-                                                "orig_subject": orig_subject,
-                                                "tgt_date": cell_tgt_date,
-                                                "tgt_day": d,
-                                                "tgt_period": p,
-                                                "tgt_class": orig_class,
-                                                "tgt_subject": subj,
-                                            }
+                                    b_busy = (
+                                        len(
+                                            find_teacher_lessons(
+                                                df_total, other_t, orig_day, orig_period
+                                            )
                                         )
-                                        st.rerun()
+                                        > 0
+                                    )
+
+                                    if a_busy or b_busy:
+                                        reason = (
+                                            "雙方皆衝堂"
+                                            if (a_busy and b_busy)
+                                            else (
+                                                f"{other_t}原時段有課"
+                                                if b_busy
+                                                else f"{teacher_a}該節有課"
+                                            )
+                                        )
+                                        p8_tag = "｜鐘點費不同" if diff_p8 else ""
+                                        st.markdown(
+                                            f"<div class='tt-card tt-red'>"
+                                            f"<div class='tt-subj'>{subj}</div>"
+                                            f"<div class='tt-meta'>{other_t}</div>"
+                                            f"<div class='tt-badge'>✕ {reason}{p8_tag}</div>"
+                                            f"</div>",
+                                            unsafe_allow_html=True,
+                                        )
+                                        if st.button(
+                                            "強行調課",
+                                            key=f"force_{orig_class}_{d}_{p}_{other_t}",
+                                            use_container_width=True,
+                                        ):
+                                            try_add_swap(
+                                                {
+                                                    "swap_type": "強行",
+                                                    "force_swap": True,
+                                                    "orig_date": actual_orig_date,
+                                                    "orig_day": orig_day,
+                                                    "orig_period": orig_period,
+                                                    "orig_class": orig_class,
+                                                    "orig_subject": orig_subject,
+                                                    "tgt_date": cell_tgt_date,
+                                                    "tgt_day": d,
+                                                    "tgt_period": p,
+                                                    "tgt_class": orig_class,
+                                                    "tgt_subject": subj,
+                                                }
+                                            )
+                                            st.rerun()
+                                    elif diff_p8:
+                                        st.markdown(
+                                            f"<div class='tt-card tt-warn'>"
+                                            f"<div class='tt-subj'>{subj}</div>"
+                                            f"<div class='tt-meta'>{other_t}</div>"
+                                            f"<div class='tt-badge'>⚠️ 鐘點費不同</div>"
+                                            f"</div>",
+                                            unsafe_allow_html=True,
+                                        )
+                                        if st.button(
+                                            "仍選這節",
+                                            key=f"pick_p8_{orig_class}_{d}_{p}_{other_t}",
+                                            use_container_width=True,
+                                        ):
+                                            try_add_swap(
+                                                {
+                                                    "swap_type": "調課",
+                                                    "force_swap": False,
+                                                    "orig_date": actual_orig_date,
+                                                    "orig_day": orig_day,
+                                                    "orig_period": orig_period,
+                                                    "orig_class": orig_class,
+                                                    "orig_subject": orig_subject,
+                                                    "tgt_date": cell_tgt_date,
+                                                    "tgt_day": d,
+                                                    "tgt_period": p,
+                                                    "tgt_class": orig_class,
+                                                    "tgt_subject": subj,
+                                                }
+                                            )
+                                            st.rerun()
+                                    else:
+                                        st.markdown(
+                                            f"<div class='tt-card tt-green'>"
+                                            f"<div class='tt-subj'>{subj}</div>"
+                                            f"<div class='tt-meta'>{other_t}</div>"
+                                            f"<div class='tt-badge'>✅ 可調課</div>"
+                                            f"</div>",
+                                            unsafe_allow_html=True,
+                                        )
+                                        if st.button(
+                                            "選這節",
+                                            key=f"pick_{orig_class}_{d}_{p}_{other_t}",
+                                            use_container_width=True,
+                                        ):
+                                            try_add_swap(
+                                                {
+                                                    "swap_type": "調課",
+                                                    "force_swap": False,
+                                                    "orig_date": actual_orig_date,
+                                                    "orig_day": orig_day,
+                                                    "orig_period": orig_period,
+                                                    "orig_class": orig_class,
+                                                    "orig_subject": orig_subject,
+                                                    "tgt_date": cell_tgt_date,
+                                                    "tgt_day": d,
+                                                    "tgt_period": p,
+                                                    "tgt_class": orig_class,
+                                                    "tgt_subject": subj,
+                                                }
+                                            )
+                                            st.rerun()
 
     # ---------- 待印清單與 Word 出單 ----------
     st.divider()
@@ -1061,7 +1106,7 @@ with tab_swap:
                 st.session_state.swap_cart = []
                 st.rerun()
     else:
-        st.info("請先選擇教師，再點選上方課表按鈕加入調代課單清單。")
+        st.info("請先選擇教師與課程，再點選上方課表按鈕加入調代課單清單。")
 
 # ==================== 分頁 2：各科教師課表查詢 ====================
 with tab_teacher:
