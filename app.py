@@ -1236,16 +1236,21 @@ if query_id:
                 key=f"sig_canvas_{row_idx}",
             )
             if st.button(f"✅ 確認同意並送出簽名（{target_teacher or '預設簽署'}）", key=f"sig_submit_{row_idx}", type="primary"):
-                if canvas.image_data is None:
-                    st.warning("⚠️ 您尚未簽名！請在白色框內簽名後再送出。")
+                try:
+                    img_data = canvas.image_data
+                except Exception:
+                    img_data = None
+
+                if img_data is None:
+                    st.warning("⚠️ 您尚未簽名（或畫布尚未同步），請在白色框內簽名後再按送出。")
                 else:
                     # 檢查非白色像素（RGB < 240）是否超過 20 點，避免細筆畫被誤判為空白
-                    rgb = canvas.image_data[:, :, :3]
+                    rgb = img_data[:, :, :3]
                     drawn_pixels = ((rgb[:, :, 0] < 240) | (rgb[:, :, 1] < 240) | (rgb[:, :, 2] < 240)).sum()
                     if drawn_pixels < 20:
                         st.warning("⚠️ 您尚未簽名！請在白色框內簽名後再送出。")
                     else:
-                        b64_sig = canvas_to_base64(canvas.image_data)
+                        b64_sig = canvas_to_base64(img_data)
                         now_str = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M")
                         # 更新狀態(R=18)、簽署時間(S=19)、簽名圖Base64(T=20)
                         ws = get_swap_worksheet()
