@@ -72,6 +72,22 @@ def set_cell_text(cell, text, size=10, bold=False, align=WD_ALIGN_PARAGRAPH.CENT
     run = p.add_run(text)
     set_run_font(run, "標楷體", size=size, bold=bold)
 
+# 設定 Word 儲存格單側框線（用於加粗分隔線）
+def set_border(cell, side, val="single", sz="18", color="000000"):
+    tcPr = cell._tc.get_or_add_tcPr()
+    tcBorders = tcPr.find(qn("w:tcBorders"))
+    if tcBorders is None:
+        tcBorders = OxmlElement("w:tcBorders")
+        tcPr.append(tcBorders)
+    border = tcBorders.find(qn(f"w:{side}"))
+    if border is None:
+        border = OxmlElement(f"w:{side}")
+        tcBorders.append(border)
+    border.set(qn("w:val"), val)
+    border.set(qn("w:sz"), sz)
+    border.set(qn("w:space"), "0")
+    border.set(qn("w:color"), color)
+
 # 自動產生「臺中市立大甲高級中等學校 教師調代課單」(.docx)
 # 支援多筆課程：每 5 筆自動分成一頁，不會跑版！
 def generate_doc(teacher_name, leave_type, date_start, date_end, rows_data):
@@ -158,6 +174,11 @@ def generate_doc(teacher_name, leave_type, date_start, date_end, rows_data):
                 vals = ["", "", "", "", "", "", "□調課\n□代課", "", "", "", "", "", "", ""]
             for c_idx, val in enumerate(vals):
                 set_cell_text(tr.cells[c_idx], val, size=10)
+
+        # 第 0～6 列：「原課」(第5欄右邊) 與「調代課程」(第6欄左邊) 中間分隔線加粗
+        for r_idx in range(7):
+            set_border(table.cell(r_idx, 5), "right", val="single", sz="18")
+            set_border(table.cell(r_idx, 6), "left", val="single", sz="18")
 
         # 第 7 列：教學組欄
         last_row = table.cell(7, 0).merge(table.cell(7, 13))
