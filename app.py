@@ -554,9 +554,9 @@ def generate_swap_docx(
                 if "空堂強行調課" in tgt_subj:
                     set_cell_text(
                         table.cell(row_idx, 12),
-                        tgt_subj,
+                        "空堂強行調課",
                         font_name=font_name,
-                        size_pt=8.5,
+                        size_pt=7.5,
                         align=WD_ALIGN_PARAGRAPH.RIGHT,
                         valign=WD_ALIGN_VERTICAL.BOTTOM,
                         color_rgb=LIGHT_GRAY,
@@ -654,7 +654,7 @@ def build_printable_html(
 
                 tgt_subj = html.escape(it["tgt_subject"])
                 if "空堂強行調課" in it["tgt_subject"]:
-                    subj_td = f"<td style='vertical-align:bottom;text-align:right;font-size:10px;color:#8c959f;'>{tgt_subj}</td>"
+                    subj_td = "<td style='vertical-align:bottom;text-align:right;font-size:9px;color:#8c959f;white-space:nowrap;'>空堂強行調課</td>"
                 else:
                     subj_td = f"<td>{tgt_subj}</td>"
 
@@ -1054,70 +1054,71 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
                                 "orig_date": actual_orig_date, "orig_day": orig_day, "orig_period": orig_period,
                                 "orig_class": orig_class, "orig_subject": orig_subject,
                                 "tgt_date": cell_tgt_date, "tgt_day": d, "tgt_period": p,
-                                "tgt_class": orig_class, "tgt_subject": "（空堂強行調課）",
+                                "tgt_class": orig_class, "tgt_subject": "空堂強行調課",
                             })
                             st.rerun()
                 else:
-                    r = cell_df.iloc[0]
-                    subj, other_t = r["科目"], r["教師姓名"]
                     is_orig = (cell_tgt_date == actual_orig_date and p == orig_period)
 
                     if is_orig:
                         st.markdown(
-                            f"<div class='tt-card tt-blue'><div class='tt-subj'>{subj}</div><div class='tt-meta'>{other_t}</div><div class='tt-badge'>■ 原課程</div></div>",
+                            f"<div class='tt-card tt-blue'><div class='tt-subj'>{orig_subject}</div><div class='tt-meta'>{teacher_a}</div><div class='tt-badge'>■ 原課程</div></div>",
                             unsafe_allow_html=True,
                         )
-                    elif wed_banned:
-                        dup_note = "｜已選過此時間" if tgt_dup else ""
-                        st.markdown(
-                            f"<div class='tt-card tt-banned'><div class='tt-subj'>{subj}</div><div class='tt-meta'>{other_t}</div><div class='tt-badge'>⛔ 週三下午禁調{dup_note}</div></div>",
-                            unsafe_allow_html=True,
-                        )
-                        if not tgt_dup:
-                            if st.button("強行調課", key=f"dlg_ban_{orig_class}_{d}_{p}_{other_t}_{cell_tgt_date}", use_container_width=True):
-                                try_add_swap({
-                                    "swap_type": "強行", "force_swap": True,
-                                    "orig_date": actual_orig_date, "orig_day": orig_day, "orig_period": orig_period,
-                                    "orig_class": orig_class, "orig_subject": orig_subject,
-                                    "tgt_date": cell_tgt_date, "tgt_day": d, "tgt_period": p,
-                                    "tgt_class": orig_class, "tgt_subject": subj,
-                                })
-                                st.rerun()
                     else:
-                        a_busy = len(find_teacher_lessons(df_all, teacher_a, d, p)) > 0
-                        b_busy = len(find_teacher_lessons(df_all, other_t, orig_day, orig_period)) > 0
-                        dup_note = "｜已選過此時間" if tgt_dup else ""
-                        if a_busy or b_busy:
-                            reason = "雙方皆衝堂" if (a_busy and b_busy) else (f"{other_t}原時段有課" if b_busy else f"{teacher_a}該節有課")
-                            p8_tag = "｜鐘點費不同" if diff_p8 else ""
+                        r = cell_df.iloc[0]
+                        subj, other_t = r["科目"], r["教師姓名"]
+                        if wed_banned:
+                            dup_note = "｜已選過此時間" if tgt_dup else ""
                             st.markdown(
-                                f"<div class='tt-card tt-red'><div class='tt-subj'>{subj}</div><div class='tt-meta'>{other_t}</div><div class='tt-badge'>✕ {reason}{p8_tag}{dup_note}</div></div>",
+                                f"<div class='tt-card tt-banned'><div class='tt-subj'>{subj}</div><div class='tt-meta'>{other_t}</div><div class='tt-badge'>⛔ 週三下午禁調{dup_note}</div></div>",
                                 unsafe_allow_html=True,
                             )
-                            btn_lbl, swap_t, is_force = "強行調課", "強行", True
-                        elif diff_p8:
-                            st.markdown(
-                                f"<div class='tt-card tt-warn'><div class='tt-subj'>{subj}</div><div class='tt-meta'>{other_t}</div><div class='tt-badge'>⚠️ 鐘點費不同{dup_note}</div></div>",
-                                unsafe_allow_html=True,
-                            )
-                            btn_lbl, swap_t, is_force = "仍選這節", "調課", False
+                            if not tgt_dup:
+                                if st.button("強行調課", key=f"dlg_ban_{orig_class}_{d}_{p}_{other_t}_{cell_tgt_date}", use_container_width=True):
+                                    try_add_swap({
+                                        "swap_type": "強行", "force_swap": True,
+                                        "orig_date": actual_orig_date, "orig_day": orig_day, "orig_period": orig_period,
+                                        "orig_class": orig_class, "orig_subject": orig_subject,
+                                        "tgt_date": cell_tgt_date, "tgt_day": d, "tgt_period": p,
+                                        "tgt_class": orig_class, "tgt_subject": subj,
+                                    })
+                                    st.rerun()
                         else:
-                            st.markdown(
-                                f"<div class='tt-card tt-green'><div class='tt-subj'>{subj}</div><div class='tt-meta'>{other_t}</div><div class='tt-badge'>✅ 可調課{dup_note}</div></div>",
-                                unsafe_allow_html=True,
-                            )
-                            btn_lbl, swap_t, is_force = "選這節", "調課", False
+                            a_busy = len(find_teacher_lessons(df_all, teacher_a, d, p)) > 0
+                            b_busy = len(find_teacher_lessons(df_all, other_t, orig_day, orig_period)) > 0
+                            dup_note = "｜已選過此時間" if tgt_dup else ""
+                            if a_busy or b_busy:
+                                reason = "雙方皆衝堂" if (a_busy and b_busy) else (f"{other_t}原時段有課" if b_busy else f"{teacher_a}該節有課")
+                                p8_tag = "｜鐘點費不同" if diff_p8 else ""
+                                st.markdown(
+                                    f"<div class='tt-card tt-red'><div class='tt-subj'>{subj}</div><div class='tt-meta'>{other_t}</div><div class='tt-badge'>✕ {reason}{p8_tag}{dup_note}</div></div>",
+                                    unsafe_allow_html=True,
+                                )
+                                btn_lbl, swap_t, is_force = "強行調課", "強行", True
+                            elif diff_p8:
+                                st.markdown(
+                                    f"<div class='tt-card tt-warn'><div class='tt-subj'>{subj}</div><div class='tt-meta'>{other_t}</div><div class='tt-badge'>⚠️ 鐘點費不同{dup_note}</div></div>",
+                                    unsafe_allow_html=True,
+                                )
+                                btn_lbl, swap_t, is_force = "仍選這節", "調課", False
+                            else:
+                                st.markdown(
+                                    f"<div class='tt-card tt-green'><div class='tt-subj'>{subj}</div><div class='tt-meta'>{other_t}</div><div class='tt-badge'>✅ 可調課{dup_note}</div></div>",
+                                    unsafe_allow_html=True,
+                                )
+                                btn_lbl, swap_t, is_force = "選這節", "調課", False
 
-                        if not tgt_dup:
-                            if st.button(btn_lbl, key=f"dlg_pick_{orig_class}_{d}_{p}_{other_t}_{cell_tgt_date}", use_container_width=True):
-                                try_add_swap({
-                                    "swap_type": swap_t, "force_swap": is_force,
-                                    "orig_date": actual_orig_date, "orig_day": orig_day, "orig_period": orig_period,
-                                    "orig_class": orig_class, "orig_subject": orig_subject,
-                                    "tgt_date": cell_tgt_date, "tgt_day": d, "tgt_period": p,
-                                    "tgt_class": orig_class, "tgt_subject": subj,
-                                })
-                                st.rerun()
+                            if not tgt_dup:
+                                if st.button(btn_lbl, key=f"dlg_pick_{orig_class}_{d}_{p}_{other_t}_{cell_tgt_date}", use_container_width=True):
+                                    try_add_swap({
+                                        "swap_type": swap_t, "force_swap": is_force,
+                                        "orig_date": actual_orig_date, "orig_day": orig_day, "orig_period": orig_period,
+                                        "orig_class": orig_class, "orig_subject": orig_subject,
+                                        "tgt_date": cell_tgt_date, "tgt_day": d, "tgt_period": p,
+                                        "tgt_class": orig_class, "tgt_subject": subj,
+                                    })
+                                    st.rerun()
 
 
 # ---------- 三大功能頁籤 ----------
