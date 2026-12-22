@@ -10,7 +10,7 @@ st.set_page_config(
 )
 
 # ====== 請在這裡填入你的 Google 試算表 ID ======
-SHEET_ID = "YOUR_SHEET_ID"
+SHEET_ID = "18oVgJOtDWjAAFq2uWc-y8qDnzvnmz_NH64piQFgiJus"
 SHEET_NAME = "總課表"
 # ================================================
 
