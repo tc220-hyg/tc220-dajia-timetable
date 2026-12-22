@@ -9,6 +9,7 @@ from docx.oxml.ns import nsdecls, qn
 from docx.shared import Cm, Pt
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 
 st.set_page_config(
     page_title="臺中市立大甲高中 115-1 課表查詢與調代課系統",
@@ -32,6 +33,7 @@ PERIODS = [
     "第八節",
 ]
 DAYS = ["一", "二", "三", "四", "五"]
+DAY_TO_NUM = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4}
 PERIOD_SHORT = {
     "第一節": "一",
     "第二節": "二",
@@ -52,7 +54,7 @@ with st.sidebar:
         ["系統預設黑體", "微軟正黑體", "標楷體", "新細明體"],
         index=0,
     )
-    font_size = st.slider("字體大小 (px)", min_value=12, max_value=22, value=14)
+    font_size = st.slider("網頁字體大小 (px)", min_value=14, max_value=24, value=16)
     docx_font_choice = st.selectbox(
         "調代課單 Word 字型",
         ["標楷體", "微軟正黑體", "新細明體"],
@@ -75,14 +77,14 @@ st.markdown(
     }}
     .tt-card {{
         border-radius: 10px;
-        padding: 10px 8px;
+        padding: 12px 8px;
         margin-bottom: 6px;
         text-align: center;
-        min-height: 90px;
+        min-height: 98px;
         display: flex;
         flex-direction: column;
         justify-content: center;
-        line-height: 1.35;
+        line-height: 1.4;
     }}
     .tt-empty {{
         border: 1px dashed #d0d7de;
@@ -109,6 +111,11 @@ st.markdown(
         background-color: #fff8c5;
         color: #7d4e00;
     }}
+    .tt-banned {{
+        border: 1.5px solid #6e7781;
+        background-color: #eaeef2;
+        color: #424a53;
+    }}
     .tt-normal {{
         border: 1px solid #d0d7de;
         background-color: #ffffff;
@@ -116,16 +123,53 @@ st.markdown(
     }}
     .tt-subj {{
         font-weight: 700;
-        font-size: 1em;
+        font-size: 1.08em;
     }}
     .tt-meta {{
-        font-size: 0.88em;
-        margin-top: 2px;
+        font-size: 0.95em;
+        margin-top: 3px;
     }}
     .tt-badge {{
-        font-size: 0.8em;
+        font-size: 0.86em;
         margin-top: 4px;
         font-weight: 600;
+    }}
+    .noon-divider {{
+        border-top: 4px solid #1f2328;
+        margin: 10px 0 12px 0;
+        text-align: center;
+        position: relative;
+    }}
+    .noon-label {{
+        background: #1f2328;
+        color: #ffffff;
+        font-size: 0.85em;
+        font-weight: 700;
+        padding: 2px 14px;
+        border-radius: 12px;
+        display: inline-block;
+        margin-top: -12px;
+    }}
+    .teacher-info-box {{
+        background: #f6f8fa;
+        border: 1px solid #d0d7de;
+        border-left: 5px solid #0969da;
+        border-radius: 8px;
+        padding: 10px 16px;
+        margin: 8px 0 14px 0;
+        font-size: 0.98em;
+        line-height: 1.6;
+    }}
+    .footer-warning {{
+        margin-top: 28px;
+        padding: 14px 18px;
+        background-color: #fff8c5;
+        border: 1.5px solid #bf8700;
+        border-radius: 8px;
+        text-align: center;
+        font-weight: 700;
+        font-size: 1.1em;
+        color: #7d4e00;
     }}
     </style>
     """,
@@ -140,6 +184,18 @@ def clean_teacher_name(name: str) -> str:
     return s
 
 
+def calc_date_in_week(ref_date: date, target_day_char: str) -> date:
+    """依據基準日期 ref_date 所在的週，算出星期一～五 (target_day_char) 對應的日期。"""
+    target_weekday = DAY_TO_NUM.get(target_day_char, ref_date.weekday())
+    monday = ref_date - timedelta(days=ref_date.weekday())
+    return monday + timedelta(days=target_weekday)
+
+
+def is_wed_afternoon_banned(day_char: str, period_str: str) -> bool:
+    """判斷是否為禮拜三下午第 6、7 節（不可調課）。"""
+    return day_char == "三" and period_str in ("第六節", "第七節")
+
+
 @st.cache_data(ttl=300)
 def load_timetable_from_gsheet(sheet_id: str, gid: str):
     csv_url = (
@@ -151,26 +207,57 @@ def load_timetable_from_gsheet(sheet_id: str, gid: str):
         str(c).replace("\ufeff", "").replace("\n", "").strip()
         for c in df.columns
     ]
-    for col in [
-        "科別",
-        "教師姓名",
-        "星期",
-        "節次",
-        "班級名稱",
-        "科目",
-        "教室/備註",
-        "節數類型",
-        "原始格子內容",
-    ]:
-        if col in df.columns:
-            df[col] = df[col].fillna("").astype(str).str.strip()
+    for col in df.columns:
+        df[col] = df[col].fillna("").astype(str).str.strip()
     if "教師姓名" in df.columns:
         df["教師姓名"] = df["教師姓名"].apply(clean_teacher_name)
     return df
 
 
+def render_teacher_summary(df_all: pd.DataFrame, teacher_name: str):
+    """顯示教師的職稱（身分別）、總時數、超鐘數及其他相關欄位資料。"""
+    sub = df_all[df_all["教師姓名"] == teacher_name]
+    if len(sub) == 0:
+        return
+    first = sub.iloc[0]
+    dept = first.get("科別", "") or "—"
+    code = first.get("教師代碼", "") or "—"
+    title = (
+        first.get("身分別", "")
+        or first.get("職稱", "")
+        or "—"
+    )
+    total_hours = len(sub)
+    overtime_hours = (
+        sub["節數類型"].str.contains("超鐘點", na=False).sum()
+        if "節數類型" in sub.columns
+        else 0
+    )
+
+    extra_parts = []
+    for extra_col in ["總時數", "基本鐘點", "減授", "超鐘點", "超鐘數", "兼課"]:
+        if extra_col in sub.columns:
+            val = first.get(extra_col, "")
+            if val:
+                extra_parts.append(f"｜<b>{extra_col}：</b>{val}")
+
+    extra_html = "".join(extra_parts)
+    st.markdown(
+        f"<div class='teacher-info-box'>"
+        f"<b>教師姓名：</b>{teacher_name} ｜ "
+        f"<b>代碼：</b>{code} ｜ "
+        f"<b>科別：</b>{dept} ｜ "
+        f"<b>職稱/身分別：</b>{title} ｜ "
+        f"<b>排課總時數：</b>{total_hours} 節 ｜ "
+        f"<b>超鐘數：</b>{overtime_hours} 節"
+        f"{extra_html}"
+        f"</div>",
+        unsafe_allow_html=True,
+    )
+
+
 # ---------- Word 表格樣式輔助函數 ----------
-def set_run_font(run, font_name="標楷體", size_pt=11, bold=False):
+def set_run_font(run, font_name="標楷體", size_pt=12, bold=False):
     run.font.name = font_name
     run.font.size = Pt(size_pt)
     run.bold = bold
@@ -213,7 +300,7 @@ def set_cell_text(
     cell,
     text,
     font_name="標楷體",
-    size_pt=10.5,
+    size_pt=12,
     bold=False,
     align=WD_ALIGN_PARAGRAPH.CENTER,
 ):
@@ -221,8 +308,8 @@ def set_cell_text(
     cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
     p = cell.paragraphs[0]
     p.alignment = align
-    p.paragraph_format.space_before = Pt(2)
-    p.paragraph_format.space_after = Pt(2)
+    p.paragraph_format.space_before = Pt(3)
+    p.paragraph_format.space_after = Pt(3)
     run = p.add_run(text)
     set_run_font(run, font_name=font_name, size_pt=size_pt, bold=bold)
 
@@ -246,15 +333,16 @@ def generate_swap_docx(
     items: list,
     font_name: str = "標楷體",
 ) -> BytesIO:
+    """加大字體與列高，減少下方留白，每頁 5 節自動換頁。"""
     doc = Document()
 
     section = doc.sections[0]
     section.page_width = Cm(29.7)
     section.page_height = Cm(21.0)
-    section.top_margin = Cm(1.5)
-    section.bottom_margin = Cm(1.5)
-    section.left_margin = Cm(1.6)
-    section.right_margin = Cm(1.6)
+    section.top_margin = Cm(1.0)
+    section.bottom_margin = Cm(1.0)
+    section.left_margin = Cm(1.2)
+    section.right_margin = Cm(1.2)
 
     rows_per_page = 5
     pages = [
@@ -268,18 +356,18 @@ def generate_swap_docx(
     col_widths = [
         1.1,
         1.1,
-        1.2,
-        1.2,
-        2.2,
-        3.5,
-        1.8,
+        1.3,
+        1.3,
+        2.3,
+        3.7,
+        2.0,
         1.1,
         1.1,
-        1.2,
-        1.2,
-        2.2,
-        3.5,
-        4.1,
+        1.3,
+        1.3,
+        2.3,
+        3.7,
+        3.7,
     ]
     THICK = {"val": "single", "sz": "18", "color": "000000"}
 
@@ -289,9 +377,10 @@ def generate_swap_docx(
 
         p_title = doc.add_paragraph()
         p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        p_title.paragraph_format.space_after = Pt(8)
+        p_title.paragraph_format.space_before = Pt(2)
+        p_title.paragraph_format.space_after = Pt(10)
         r_title = p_title.add_run("臺中市立大甲高級中等學校 教師調代課單")
-        set_run_font(r_title, font_name=font_name, size_pt=18, bold=True)
+        set_run_font(r_title, font_name=font_name, size_pt=22, bold=True)
 
         leave_checks = " ".join(
             [
@@ -300,20 +389,20 @@ def generate_swap_docx(
             ]
         )
         p_info = doc.add_paragraph()
-        p_info.paragraph_format.space_after = Pt(4)
+        p_info.paragraph_format.space_after = Pt(6)
         r_info = p_info.add_run(
-            f"姓名：{teacher_name}  假別：{leave_checks}____________"
+            f"姓名：{teacher_name}   假別：{leave_checks}____________"
         )
-        set_run_font(r_info, font_name=font_name, size_pt=12)
+        set_run_font(r_info, font_name=font_name, size_pt=14)
 
         p_date = doc.add_paragraph()
-        p_date.paragraph_format.space_after = Pt(8)
+        p_date.paragraph_format.space_after = Pt(10)
         r_date = p_date.add_run(
             f"請假日期：自 {roc_s_y} 年 {start_date.month} 月"
             f" {start_date.day} 日 起至 {roc_e_y} 年 {end_date.month} 月"
             f" {end_date.day} 日 止"
         )
-        set_run_font(r_date, font_name=font_name, size_pt=12)
+        set_run_font(r_date, font_name=font_name, size_pt=14)
 
         table = doc.add_table(rows=8, cols=14)
         table.alignment = WD_TABLE_ALIGNMENT.CENTER
@@ -337,12 +426,13 @@ def generate_swap_docx(
 
         c_orig_hdr = table.cell(0, 0).merge(table.cell(0, 5))
         set_cell_text(
-            c_orig_hdr, "原 課", font_name=font_name, size_pt=12, bold=True
+            c_orig_hdr, "原 課", font_name=font_name, size_pt=14, bold=True
         )
         c_new_hdr = table.cell(0, 6).merge(table.cell(0, 13))
         set_cell_text(
-            c_new_hdr, "調代課程", font_name=font_name, size_pt=12, bold=True
+            c_new_hdr, "調代課程", font_name=font_name, size_pt=14, bold=True
         )
+        table.rows[0].height = Cm(1.0)
 
         headers = [
             "月",
@@ -365,13 +455,14 @@ def generate_swap_docx(
                 table.cell(1, ci),
                 h_text,
                 font_name=font_name,
-                size_pt=10.5,
+                size_pt=12,
                 bold=True,
             )
+        table.rows[1].height = Cm(1.0)
 
         for r_offset in range(rows_per_page):
             row_idx = 2 + r_offset
-            table.rows[row_idx].height = Cm(1.85)
+            table.rows[row_idx].height = Cm(2.45)
             if r_offset < len(page_items):
                 it = page_items[r_offset]
                 orig_d = it["orig_date"]
@@ -379,40 +470,39 @@ def generate_swap_docx(
                     table.cell(row_idx, 0),
                     str(orig_d.month),
                     font_name=font_name,
-                    size_pt=10,
+                    size_pt=12,
                 )
                 set_cell_text(
                     table.cell(row_idx, 1),
                     str(orig_d.day),
                     font_name=font_name,
-                    size_pt=10,
+                    size_pt=12,
                 )
                 set_cell_text(
                     table.cell(row_idx, 2),
                     it["orig_day"],
                     font_name=font_name,
-                    size_pt=10,
+                    size_pt=12,
                 )
                 set_cell_text(
                     table.cell(row_idx, 3),
                     PERIOD_SHORT.get(it["orig_period"], it["orig_period"]),
                     font_name=font_name,
-                    size_pt=10,
+                    size_pt=12,
                 )
                 set_cell_text(
                     table.cell(row_idx, 4),
                     it["orig_class"],
                     font_name=font_name,
-                    size_pt=9.5,
+                    size_pt=11.5,
                 )
                 set_cell_text(
                     table.cell(row_idx, 5),
                     it["orig_subject"],
                     font_name=font_name,
-                    size_pt=9.5,
+                    size_pt=11.5,
                 )
 
-                # 強行調課時維持未勾選（□調課 □代課）
                 if it.get("force_swap", False):
                     chk_text = "□調課\n□代課"
                 elif it.get("swap_type") == "調課":
@@ -422,10 +512,7 @@ def generate_swap_docx(
                 else:
                     chk_text = "□調課\n□代課"
                 set_cell_text(
-                    table.cell(row_idx, 6),
-                    chk_text,
-                    font_name=font_name,
-                    size_pt=9.5,
+                    table.cell(row_idx, 6), chk_text, font_name=font_name, size_pt=11
                 )
 
                 tgt_d = it["tgt_date"]
@@ -433,40 +520,40 @@ def generate_swap_docx(
                     table.cell(row_idx, 7),
                     str(tgt_d.month),
                     font_name=font_name,
-                    size_pt=10,
+                    size_pt=12,
                 )
                 set_cell_text(
                     table.cell(row_idx, 8),
                     str(tgt_d.day),
                     font_name=font_name,
-                    size_pt=10,
+                    size_pt=12,
                 )
                 set_cell_text(
                     table.cell(row_idx, 9),
                     it["tgt_day"],
                     font_name=font_name,
-                    size_pt=10,
+                    size_pt=12,
                 )
                 set_cell_text(
                     table.cell(row_idx, 10),
                     PERIOD_SHORT.get(it["tgt_period"], it["tgt_period"]),
                     font_name=font_name,
-                    size_pt=10,
+                    size_pt=12,
                 )
                 set_cell_text(
                     table.cell(row_idx, 11),
                     it["tgt_class"],
                     font_name=font_name,
-                    size_pt=9.5,
+                    size_pt=11.5,
                 )
                 set_cell_text(
                     table.cell(row_idx, 12),
                     it["tgt_subject"],
                     font_name=font_name,
-                    size_pt=9.5,
+                    size_pt=11.5,
                 )
                 set_cell_text(
-                    table.cell(row_idx, 13), "", font_name=font_name, size_pt=10
+                    table.cell(row_idx, 13), "", font_name=font_name, size_pt=12
                 )
             else:
                 for ci in range(14):
@@ -475,18 +562,18 @@ def generate_swap_docx(
                         table.cell(row_idx, ci),
                         val,
                         font_name=font_name,
-                        size_pt=9.5,
+                        size_pt=11,
                     )
 
         c_foot = table.cell(7, 0).merge(table.cell(7, 13))
         set_cell_text(
             c_foot,
-            " □ 無課務問題     教學組：",
+            " □ 無課務問題        教學組：",
             font_name=font_name,
-            size_pt=11,
+            size_pt=13,
             align=WD_ALIGN_PARAGRAPH.LEFT,
         )
-        table.rows[7].height = Cm(1.1)
+        table.rows[7].height = Cm(1.3)
 
         for r_i in range(8):
             for c_i in range(14):
@@ -500,10 +587,10 @@ def generate_swap_docx(
                         set_cell_borders(cell, left=THICK)
 
         p_note_title = doc.add_paragraph()
-        p_note_title.paragraph_format.space_before = Pt(8)
-        p_note_title.paragraph_format.space_after = Pt(2)
+        p_note_title.paragraph_format.space_before = Pt(10)
+        p_note_title.paragraph_format.space_after = Pt(3)
         r_nt = p_note_title.add_run("注意事項：")
-        set_run_font(r_nt, font_name=font_name, size_pt=10)
+        set_run_font(r_nt, font_name=font_name, size_pt=12, bold=True)
 
         for line in [
             "1、事假、病假(三日內)及休假者，課務問題請自理，並請任課教師簽名。",
@@ -511,9 +598,9 @@ def generate_swap_docx(
         ]:
             p_n = doc.add_paragraph()
             p_n.paragraph_format.space_before = Pt(0)
-            p_n.paragraph_format.space_after = Pt(2)
+            p_n.paragraph_format.space_after = Pt(3)
             r_n = p_n.add_run(line)
-            set_run_font(r_n, font_name=font_name, size_pt=10)
+            set_run_font(r_n, font_name=font_name, size_pt=11.5)
 
     buf = BytesIO()
     doc.save(buf)
@@ -527,12 +614,40 @@ if "swap_cart" not in st.session_state:
 if "swap_alert" not in st.session_state:
     st.session_state.swap_alert = None
 
-# ---------- 主標題與即時時間 ----------
+# ---------- 主標題與即時跳動時鐘 ----------
 now_tw = datetime.now(TW_TZ)
 st.title("📅 臺中市立大甲高中 115-1 課表查詢與調代課系統")
-st.caption(
-    f"🕒 現在時間：{now_tw.strftime('%Y-%m-%d %H:%M:%S')}（臺灣時間）｜"
-    "資料來源：Google 雲端試算表｜設計：余鼎元"
+
+components.html(
+    """
+    <div id="live-clock" style="
+        font-family: 'Microsoft JhengHei', sans-serif;
+        font-size: 20px;
+        font-weight: 700;
+        color: #1f2937;
+        background: #f0f4f8;
+        padding: 8px 16px;
+        border-radius: 8px;
+        border-left: 5px solid #0969da;
+        display: inline-block;
+    "></div>
+    <script>
+    function updateClock() {
+        const now = new Date();
+        const opts = {
+            timeZone: 'Asia/Taipei',
+            year: 'numeric', month: '2-digit', day: '2-digit',
+            hour: '2-digit', minute: '2-digit', second: '2-digit',
+            hour12: false, weekday: 'short'
+        };
+        const str = new Intl.DateTimeFormat('zh-TW', opts).format(now);
+        document.getElementById('live-clock').innerText = '🕒 現在時間：' + str + '（臺灣時間）｜設計：余鼎元';
+    }
+    updateClock();
+    setInterval(updateClock, 1000);
+    </script>
+    """,
+    height=54,
 )
 
 try:
@@ -549,12 +664,18 @@ if "教師姓名" not in df_total.columns:
     st.write(list(df_total.columns))
     st.stop()
 
+# 過濾科別清單，排除含有 PDF 或 補齊 的項目
 has_dept = "科別" in df_total.columns
-dept_list = (
-    ["全部科別"] + sorted([d for d in df_total["科別"].unique() if d])
-    if has_dept
-    else ["全部科別"]
-)
+if has_dept:
+    valid_depts = [
+        d
+        for d in df_total["科別"].unique()
+        if d and ("PDF" not in d.upper()) and ("補齊" not in d)
+    ]
+    dept_list = ["全部科別"] + sorted(valid_depts)
+else:
+    dept_list = ["全部科別"]
+
 class_list = sorted([c for c in df_total["班級名稱"].unique() if c])
 
 
@@ -595,37 +716,43 @@ def try_add_swap(item: dict):
 
     st.session_state.swap_cart.append(item)
 
-    # 第八節鐘點費不同警訊
     if (item["orig_period"] == "第八節") != (item["tgt_period"] == "第八節"):
         st.session_state.swap_alert = (
             "warning",
             f"⚠️ 鐘點費不同，請注意！已將 星期{item['orig_day']} {item['orig_period']} "
-            f"與 星期{item['tgt_day']} {item['tgt_period']} 加入清單。",
+            f"與 {item['tgt_date'].month}/{item['tgt_date'].day} 星期{item['tgt_day']} {item['tgt_period']} 加入清單。",
         )
     elif item.get("force_swap", False):
         st.session_state.swap_alert = (
             "warning",
-            f"⚠️ 已強行加入：星期{item['tgt_day']} {item['tgt_period']}（{item['tgt_subject']}），"
+            f"⚠️ 已強行加入：{item['tgt_date'].month}/{item['tgt_date'].day} 星期{item['tgt_day']} {item['tgt_period']}（{item['tgt_subject']}），"
             "Word 單上將維持不勾選調課／代課。",
         )
     else:
         st.session_state.swap_alert = (
             "success",
-            f"✅ 已加入調課：星期{item['tgt_day']} {item['tgt_period']}（{item['tgt_subject']}）！",
+            f"✅ 已加入調課：{item['tgt_date'].month}/{item['tgt_date'].day} 星期{item['tgt_day']} {item['tgt_period']}（{item['tgt_subject']}）！",
         )
     return True
+
+
+def render_noon_line():
+    st.markdown(
+        "<div class='noon-divider'><span class='noon-label'>午休時間</span></div>",
+        unsafe_allow_html=True,
+    )
 
 
 # ---------- 三大功能頁籤 ----------
 tab_swap, tab_teacher, tab_class = st.tabs(
     [
-        "🔄 視覺化調代課與出單",
+        "🔄 調代課查詢及出單",
         "👨‍🏫 各科教師課表查詢",
         "🏫 各班級課表查詢",
     ]
 )
 
-# ==================== 分頁 1：視覺化調代課 ====================
+# ==================== 分頁 1：調代課查詢及出單 ====================
 with tab_swap:
     if st.session_state.swap_alert:
         level, msg = st.session_state.swap_alert
@@ -647,18 +774,21 @@ with tab_swap:
         )
     with c_top3:
         orig_date = st.date_input(
-            "原課程日期", value=now_tw.date(), key="swap_orig_date"
+            "原課程所在週日期", value=now_tw.date(), key="swap_orig_date"
         )
     with c_top4:
-        tgt_date = st.date_input(
-            "目標課程日期（預設隔日）",
-            value=now_tw.date() + timedelta(days=1),
-            key="swap_tgt_date",
+        tgt_week_date = st.date_input(
+            "目標調課所在週（可選跨週）",
+            value=now_tw.date(),
+            key="swap_tgt_week_date",
         )
 
     if teacher_a == "請選擇":
         st.info("👆 請先在上方選擇「請假教師（原教師）」。")
     else:
+        # 顯示老師的職稱、總時數、超鐘數
+        render_teacher_summary(df_total, teacher_a)
+
         df_a_all = df_total[df_total["教師姓名"] == teacher_a]
         lesson_options = []
         lesson_map = {}
@@ -681,29 +811,44 @@ with tab_swap:
             orig_period = orig_row["節次"]
             orig_class = orig_row["班級名稱"]
             orig_subject = orig_row["科目"]
+            actual_orig_date = calc_date_in_week(orig_date, orig_day)
+
+            if is_wed_afternoon_banned(orig_day, orig_period):
+                st.error(
+                    f"⛔ 注意：您選擇的原課程（星期三 {orig_period}）屬於**禮拜三下午第 6、7 節，依規定不可調課！**"
+                )
 
             st.markdown(
                 f"#### 🏫 **{orig_class}** 班級週課表 — "
-                f"🔵 藍色：原課程 🟢 綠色：可調課 🟡 黃色：第八節鐘點費不同 🔴 紅色：衝堂（可強行調課）"
+                f"原課程：**{actual_orig_date.month}/{actual_orig_date.day} (星期{orig_day}) {orig_period}**"
+            )
+            st.caption(
+                "🔵 藍色：原課程 🟢 綠色：可調課 🟡 黃色：第八節鐘點費不同 🔴 紅色：衝堂（可強行調課） ⛔ 灰色：週三下午 6、7 節禁調"
             )
 
             df_cls = df_total[df_total["班級名稱"] == orig_class]
 
-            hdr_cols = st.columns([0.8] + [2] * 5)
+            hdr_cols = st.columns([0.85] + [2] * 5)
             hdr_cols[0].markdown("**節次**")
             for di, d in enumerate(DAYS):
+                d_date = calc_date_in_week(tgt_week_date, d)
                 hdr_cols[di + 1].markdown(
-                    f"<div style='text-align:center;font-weight:700;'>星期{d}</div>",
+                    f"<div style='text-align:center;font-weight:700;'>星期{d}<br><span style='font-weight:400;color:#57606a;'>({d_date.month}/{d_date.day})</span></div>",
                     unsafe_allow_html=True,
                 )
 
-            for p in PERIODS:
-                row_cols = st.columns([0.8] + [2] * 5)
+            for p_idx, p in enumerate(PERIODS):
+                # 在第四節與第五節中間加上粗線（橫跨中午）
+                if p == "第五節":
+                    render_noon_line()
+
+                row_cols = st.columns([0.85] + [2] * 5)
                 row_cols[0].markdown(
-                    f"<div style='padding-top:26px;font-weight:600;text-align:center;'>{p}</div>",
+                    f"<div style='padding-top:28px;font-weight:700;text-align:center;'>{p}</div>",
                     unsafe_allow_html=True,
                 )
                 for di, d in enumerate(DAYS):
+                    cell_tgt_date = calc_date_in_week(tgt_week_date, d)
                     cell_df = df_cls[(df_cls["星期"] == d) & (df_cls["節次"] == p)]
                     with row_cols[di + 1]:
                         if len(cell_df) == 0:
@@ -715,8 +860,14 @@ with tab_swap:
                             r = cell_df.iloc[0]
                             subj = r["科目"]
                             other_t = r["教師姓名"]
-                            is_orig = d == orig_day and p == orig_period
+                            is_orig = (
+                                cell_tgt_date == actual_orig_date
+                                and p == orig_period
+                            )
                             diff_p8 = (orig_period == "第八節") != (p == "第八節")
+                            wed_banned = is_wed_afternoon_banned(d, p) or is_wed_afternoon_banned(
+                                orig_day, orig_period
+                            )
 
                             if is_orig:
                                 st.markdown(
@@ -724,6 +875,15 @@ with tab_swap:
                                     f"<div class='tt-subj'>{subj}</div>"
                                     f"<div class='tt-meta'>{other_t}</div>"
                                     f"<div class='tt-badge'>■ 原課程</div>"
+                                    f"</div>",
+                                    unsafe_allow_html=True,
+                                )
+                            elif wed_banned:
+                                st.markdown(
+                                    f"<div class='tt-card tt-banned'>"
+                                    f"<div class='tt-subj'>{subj}</div>"
+                                    f"<div class='tt-meta'>{other_t}</div>"
+                                    f"<div class='tt-badge'>⛔ 週三下午禁調</div>"
                                     f"</div>",
                                     unsafe_allow_html=True,
                                 )
@@ -768,12 +928,12 @@ with tab_swap:
                                             {
                                                 "swap_type": "強行",
                                                 "force_swap": True,
-                                                "orig_date": orig_date,
+                                                "orig_date": actual_orig_date,
                                                 "orig_day": orig_day,
                                                 "orig_period": orig_period,
                                                 "orig_class": orig_class,
                                                 "orig_subject": orig_subject,
-                                                "tgt_date": tgt_date,
+                                                "tgt_date": cell_tgt_date,
                                                 "tgt_day": d,
                                                 "tgt_period": p,
                                                 "tgt_class": orig_class,
@@ -799,12 +959,12 @@ with tab_swap:
                                             {
                                                 "swap_type": "調課",
                                                 "force_swap": False,
-                                                "orig_date": orig_date,
+                                                "orig_date": actual_orig_date,
                                                 "orig_day": orig_day,
                                                 "orig_period": orig_period,
                                                 "orig_class": orig_class,
                                                 "orig_subject": orig_subject,
-                                                "tgt_date": tgt_date,
+                                                "tgt_date": cell_tgt_date,
                                                 "tgt_day": d,
                                                 "tgt_period": p,
                                                 "tgt_class": orig_class,
@@ -830,12 +990,12 @@ with tab_swap:
                                             {
                                                 "swap_type": "調課",
                                                 "force_swap": False,
-                                                "orig_date": orig_date,
+                                                "orig_date": actual_orig_date,
                                                 "orig_day": orig_day,
                                                 "orig_period": orig_period,
                                                 "orig_class": orig_class,
                                                 "orig_subject": orig_subject,
-                                                "tgt_date": tgt_date,
+                                                "tgt_date": cell_tgt_date,
                                                 "tgt_day": d,
                                                 "tgt_period": p,
                                                 "tgt_class": orig_class,
@@ -916,10 +1076,11 @@ with tab_teacher:
     if q_teacher == "請選擇":
         st.info("👆 請先選擇教師。")
     else:
+        render_teacher_summary(df_total, q_teacher)
         df_qt = df_total[df_total["教師姓名"] == q_teacher]
         st.markdown(f"#### {q_teacher} 老師 週課表")
 
-        hdr_t = st.columns([0.8] + [2] * 5)
+        hdr_t = st.columns([0.85] + [2] * 5)
         hdr_t[0].markdown("**節次**")
         for di, d in enumerate(DAYS):
             hdr_t[di + 1].markdown(
@@ -927,9 +1088,11 @@ with tab_teacher:
                 unsafe_allow_html=True,
             )
         for p in PERIODS:
-            r_t = st.columns([0.8] + [2] * 5)
+            if p == "第五節":
+                render_noon_line()
+            r_t = st.columns([0.85] + [2] * 5)
             r_t[0].markdown(
-                f"<div style='padding-top:26px;font-weight:600;text-align:center;'>{p}</div>",
+                f"<div style='padding-top:28px;font-weight:700;text-align:center;'>{p}</div>",
                 unsafe_allow_html=True,
             )
             for di, d in enumerate(DAYS):
@@ -957,7 +1120,7 @@ with tab_class:
     df_qc = df_total[df_total["班級名稱"] == q_class]
     st.markdown(f"#### {q_class} 週課表")
 
-    hdr_c = st.columns([0.8] + [2] * 5)
+    hdr_c = st.columns([0.85] + [2] * 5)
     hdr_c[0].markdown("**節次**")
     for di, d in enumerate(DAYS):
         hdr_c[di + 1].markdown(
@@ -965,9 +1128,11 @@ with tab_class:
             unsafe_allow_html=True,
         )
     for p in PERIODS:
-        r_c = st.columns([0.8] + [2] * 5)
+        if p == "第五節":
+            render_noon_line()
+        r_c = st.columns([0.85] + [2] * 5)
         r_c[0].markdown(
-            f"<div style='padding-top:26px;font-weight:600;text-align:center;'>{p}</div>",
+            f"<div style='padding-top:28px;font-weight:700;text-align:center;'>{p}</div>",
             unsafe_allow_html=True,
         )
         for di, d in enumerate(DAYS):
@@ -988,3 +1153,9 @@ with tab_class:
                         f"</div>",
                         unsafe_allow_html=True,
                     )
+
+# ---------- 頁面底部警語 ----------
+st.markdown(
+    "<div class='footer-warning'>⚠️ 調代課僅供參考，仍依教學組為準。</div>",
+    unsafe_allow_html=True,
+)
