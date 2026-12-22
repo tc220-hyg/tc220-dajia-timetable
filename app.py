@@ -3,6 +3,7 @@ import io
 import datetime
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 from docx import Document
 from docx.shared import Pt, Cm
 from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -12,8 +13,27 @@ from docx.oxml.ns import qn
 
 st.set_page_config(page_title="大甲高中 115-1 課表查詢與調課系統", layout="wide")
 
+# 加強版防翻譯：盡最大可能阻止 Chrome / Edge 自動翻譯干擾 Streamlit 導致 removeChild 錯誤
+st.markdown('<meta name="google" content="notranslate">', unsafe_allow_html=True)
+components.html(
+    """
+    <script>
+        try {
+            window.parent.document.documentElement.setAttribute("lang", "zh-Hant");
+            window.parent.document.documentElement.setAttribute("translate", "no");
+            window.parent.document.documentElement.classList.add("notranslate");
+        } catch (e) {}
+    </script>
+    """,
+    height=0,
+)
+
 DAYS = ["一", "二", "三", "四", "五"]
 PERIODS = ["第一節", "第二節", "第三節", "第四節", "第五節", "第六節", "第七節", "第八節"]
+
+# 初始化「調代課單待印清單」
+if "cart" not in st.session_state:
+    st.session_state.cart = []
 
 # 從雲端 Google 試算表讀取最新課表（每 60 秒自動重新抓取）
 @st.cache_data(ttl=60)
@@ -30,7 +50,7 @@ except Exception:
     st.error("❌ 無法讀取雲端 Google 試算表！請確認試算表共用權限已設為「知道連結的人」→「檢視者」。")
     st.stop()
 
-# 設定 Word 儲存格字型（標楷體/微軟正黑體相容）
+# 設定 Word 儲存格字型（標楷體相容）
 def set_run_font(run, font_name="標楷體", size=11, bold=False):
     run.font.name = font_name
     run.font.size = Pt(size)
@@ -53,11 +73,11 @@ def set_cell_text(cell, text, size=10, bold=False, align=WD_ALIGN_PARAGRAPH.CENT
     set_run_font(run, "標楷體", size=size, bold=bold)
 
 # 自動產生「臺中市立大甲高級中等學校 教師調代課單」(.docx)
+# 支援多筆課程：每 5 筆自動分成一頁，不會跑版！
 def generate_doc(teacher_name, leave_type, date_start, date_end, rows_data):
     doc = Document()
-    # 設定版面為橫向 A4，方便完整塞進 14 欄位
     section = doc.sections[0]
-    section.orientation = 1  # LANDSCAPE
+    section.orientation = 1  # LANDSCAPE (橫向 A4)
     new_w, new_h = section.page_height, section.page_width
     section.page_width, section.page_height = new_w, new_h
     section.top_margin = Cm(1.2)
@@ -65,80 +85,93 @@ def generate_doc(teacher_name, leave_type, date_start, date_end, rows_data):
     section.left_margin = Cm(1.2)
     section.right_margin = Cm(1.2)
 
-    # 標題
-    p_title = doc.add_paragraph()
-    p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    p_title.paragraph_format.space_after = Pt(6)
-    r = p_title.add_run("臺中市立大甲高級中等學校  教師調代課單")
-    set_run_font(r, "標楷體", size=18, bold=True)
-
-    # 姓名與假別
-    leave_marks = {k: ("☑" if k == leave_type else "□") for k in ["事假", "病假", "公假", "其他"]}
-    p_info = doc.add_paragraph()
-    p_info.paragraph_format.space_after = Pt(4)
-    r_info = p_info.add_run(
-        f"姓名：{teacher_name}    假別：{leave_marks['事假']}事假  "
-        f"{leave_marks['病假']}病假  {leave_marks['公假']}公假  {leave_marks['其他']}其他___________"
-    )
-    set_run_font(r_info, "標楷體", size=12)
-
-    # 請假日期（轉民國年）
     def roc(d):
         return f"{d.year - 1911} 年 {d.month} 月 {d.day} 日"
-    p_date = doc.add_paragraph()
-    p_date.paragraph_format.space_after = Pt(8)
-    r_date = p_date.add_run(f"請假日期：自 {roc(date_start)} 起至 {roc(date_end)} 止")
-    set_run_font(r_date, "標楷體", size=12)
 
-    # 建立主表格：表頭 2 列 + 資料 5 列 + 教學組列 1 列 = 8 列，共 14 欄
-    table = doc.add_table(rows=8, cols=14)
-    table.style = "Table Grid"
-    table.alignment = WD_TABLE_ALIGNMENT.CENTER
+    leave_marks = {k: ("☑" if k == leave_type else "□") for k in ["事假", "病假", "公假", "其他"]}
 
-    # 第 0 列：原課 (0..5) / 調代課程 (6..13)
-    table.cell(0, 0).merge(table.cell(0, 5))
-    set_cell_text(table.cell(0, 0), "原 課", size=13, bold=True)
-    table.cell(0, 6).merge(table.cell(0, 13))
-    set_cell_text(table.cell(0, 6), "調代課程", size=13, bold=True)
+    # 每 5 筆切成一頁
+    chunks = [rows_data[i:i + 5] for i in range(0, len(rows_data), 5)] or [[]]
 
-    # 第 1 列：細項表頭
-    headers = ["月", "日", "星期", "節次", "班級", "科目", "調代課", "月", "日", "星期", "節次", "班級", "科目", "任課教師簽章"]
-    for i, h in enumerate(headers):
-        set_cell_text(table.cell(1, i), h, size=10, bold=True)
+    for page_idx, chunk in enumerate(chunks):
+        if page_idx > 0:
+            doc.add_page_break()
 
-    # 設定欄寬（總寬約 27.3 cm）
-    col_widths = [Cm(1.0), Cm(1.0), Cm(1.2), Cm(1.5), Cm(2.0), Cm(2.6), Cm(2.1),
-                  Cm(1.0), Cm(1.0), Cm(1.2), Cm(1.5), Cm(2.0), Cm(2.6), Cm(4.2)]
-    for row in table.rows:
-        for idx, w in enumerate(col_widths):
-            row.cells[idx].width = w
+        # 標題
+        p_title = doc.add_paragraph()
+        p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        p_title.paragraph_format.space_after = Pt(6)
+        r = p_title.add_run("臺中市立大甲高級中等學校  教師調代課單")
+        set_run_font(r, "標楷體", size=18, bold=True)
 
-    # 填入資料（共 5 列，沒填滿的保留空白與勾選框）
-    for r_idx in range(5):
-        tr = table.rows[2 + r_idx]
-        tr.height = Cm(1.5)
-        if r_idx < len(rows_data):
-            item = rows_data[r_idx]
-            vals = [
-                item["o_m"], item["o_d"], item["o_w"], item["o_p"], item["o_cls"], item["o_sub"],
-                f"{'☑' if item['mode']=='調課' else '□'}調課\n{'☑' if item['mode']=='代課' else '□'}代課",
-                item["n_m"], item["n_d"], item["n_w"], item["n_p"], item["n_cls"], item["n_sub"],
-                ""
-            ]
-        else:
-            vals = ["", "", "", "", "", "", "□調課\n□代課", "", "", "", "", "", "", ""]
-        for c_idx, val in enumerate(vals):
-            set_cell_text(tr.cells[c_idx], val, size=10)
+        # 姓名與假別
+        p_info = doc.add_paragraph()
+        p_info.paragraph_format.space_after = Pt(4)
+        r_info = p_info.add_run(
+            f"姓名：{teacher_name}    假別：{leave_marks['事假']}事假  "
+            f"{leave_marks['病假']}病假  {leave_marks['公假']}公假  {leave_marks['其他']}其他___________"
+        )
+        set_run_font(r_info, "標楷體", size=12)
 
-    # 第 7 列：教學組欄
-    last_row = table.cell(7, 0).merge(table.cell(7, 13))
-    set_cell_text(last_row, "□ 無課務問題       教學組：", size=12, align=WD_ALIGN_PARAGRAPH.LEFT)
+        # 請假日期（轉民國年）
+        p_date = doc.add_paragraph()
+        p_date.paragraph_format.space_after = Pt(8)
+        r_date = p_date.add_run(f"請假日期：自 {roc(date_start)} 起至 {roc(date_end)} 止")
+        set_run_font(r_date, "標楷體", size=12)
 
-    # 注意事項
-    p_note = doc.add_paragraph()
-    p_note.paragraph_format.space_before = Pt(8)
-    rn = p_note.add_run("注意事項：\n1、事假、病假(三日內)及休假者，課務問題請自理，並請任課教師簽名。")
-    set_run_font(rn, "標楷體", size=10)
+        # 主表格：表頭 2 列 + 資料 5 列 + 教學組列 1 列 = 8 列，共 14 欄
+        table = doc.add_table(rows=8, cols=14)
+        table.style = "Table Grid"
+        table.alignment = WD_TABLE_ALIGNMENT.CENTER
+
+        # 第 0 列：原課 (0..5) / 調代課程 (6..13)
+        table.cell(0, 0).merge(table.cell(0, 5))
+        set_cell_text(table.cell(0, 0), "原 課", size=13, bold=True)
+        table.cell(0, 6).merge(table.cell(0, 13))
+        set_cell_text(table.cell(0, 6), "調代課程", size=13, bold=True)
+
+        # 第 1 列：細項表頭
+        headers = ["月", "日", "星期", "節次", "班級", "科目", "調代課", "月", "日", "星期", "節次", "班級", "科目", "任課教師簽章"]
+        for i, h in enumerate(headers):
+            set_cell_text(table.cell(1, i), h, size=10, bold=True)
+
+        # 設定欄寬（總寬約 27.3 cm）
+        col_widths = [Cm(1.0), Cm(1.0), Cm(1.2), Cm(1.5), Cm(2.0), Cm(2.6), Cm(2.1),
+                      Cm(1.0), Cm(1.0), Cm(1.2), Cm(1.5), Cm(2.0), Cm(2.6), Cm(4.2)]
+        for row in table.rows:
+            for idx, w in enumerate(col_widths):
+                row.cells[idx].width = w
+
+        # 填入資料（共 5 列，沒填滿的保留空白與勾選框）
+        for r_idx in range(5):
+            tr = table.rows[2 + r_idx]
+            tr.height = Cm(1.5)
+            if r_idx < len(chunk):
+                item = chunk[r_idx]
+                vals = [
+                    item["o_m"], item["o_d"], item["o_w"], item["o_p"], item["o_cls"], item["o_sub"],
+                    f"{'☑' if item['mode']=='調課' else '□'}調課\n{'☑' if item['mode']=='代課' else '□'}代課",
+                    item["n_m"], item["n_d"], item["n_w"], item["n_p"], item["n_cls"], item["n_sub"],
+                    ""
+                ]
+            else:
+                vals = ["", "", "", "", "", "", "□調課\n□代課", "", "", "", "", "", "", ""]
+            for c_idx, val in enumerate(vals):
+                set_cell_text(tr.cells[c_idx], val, size=10)
+
+        # 第 7 列：教學組欄
+        last_row = table.cell(7, 0).merge(table.cell(7, 13))
+        set_cell_text(last_row, "□ 無課務問題       教學組：", size=12, align=WD_ALIGN_PARAGRAPH.LEFT)
+
+        # 注意事項（已補齊第 1、2 點）
+        p_note = doc.add_paragraph()
+        p_note.paragraph_format.space_before = Pt(8)
+        rn = p_note.add_run(
+            "注意事項：\n"
+            "1、事假、病假(三日內)及休假者，課務問題請自理，並請任課教師簽名。\n"
+            "2、本單請與請假卡一併交至教學組，待課務事宜處理妥善後，本單由教學組留存。"
+        )
+        set_run_font(rn, "標楷體", size=10)
 
     buf = io.BytesIO()
     doc.save(buf)
@@ -184,7 +217,7 @@ def render_timetable_html(sub_df, value_cols):
             tds.append(f"<td class='tt-cell'>{content}</td>")
         rows_html.append("<tr>" + "".join(tds) + "</tr>")
 
-    st.markdown(f"{css}<div class='tt-wrap'><table class='tt-table'><thead>{header}</thead><tbody>{''.join(rows_html)}</tbody></table></div>", unsafe_allow_html=True)
+    st.markdown(f"{css}<div class='tt-wrap notranslate' translate='no'><table class='tt-table'><thead>{header}</thead><tbody>{''.join(rows_html)}</tbody></table></div>", unsafe_allow_html=True)
 
 def get_courses(name, day, period):
     cond = (
@@ -225,7 +258,7 @@ with tab2:
     sub_c = df_sched[df_sched["班級名稱"].astype(str) == sel_class]
     render_timetable_html(sub_c, ["科目", "教師姓名", "教室/備註"])
 
-# --- 分頁 3：調課衝堂檢測 + 自動產生調代課單 ---
+# --- 分頁 3：調課衝堂檢測 + 多節批次加入調代課單 ---
 with tab3:
     col1, col2 = st.columns(2)
     with col1:
@@ -266,12 +299,11 @@ with tab3:
             else:
                 st.info("ℹ️ 此時段目前為空堂（將判定為單向調課／代課評估）")
 
-    st.divider()
-    leave_type = st.radio("假別（用於產生調代課單）", ["事假", "病假", "公假", "其他"], horizontal=True)
-
-    # 進行檢測並決定是否顯示下載按鈕
+    # 進行檢測並決定是否可加入清單
     can_export = False
     export_mode = "調課"
+    row_item = None
+
     if tA != "請選擇" and tB != "請選擇":
         has_A = not courses_A.empty
         has_B = not courses_B.empty
@@ -307,10 +339,14 @@ with tab3:
                         reasons.append(f"{tB} 在星期{dA}{pA}已有課")
                     st.error("❌ 無法對調：" + "；".join(reasons))
 
-        # 只要 A 有課，就開放直接下載調代課單
+        # 組合調代課單資料列
         if has_A:
             cA = courses_A.iloc[0]
-            if has_B and not a_busy_at_b and not b_busy_at_a:
+            if tA == tB and not a_busy_at_b:
+                export_mode = "調課"
+                n_cls, n_sub = str(cA["班級名稱"]).strip(), str(cA["科目"]).strip()
+                can_export = True
+            elif has_B and not a_busy_at_b and not b_busy_at_a:
                 cB = courses_B.iloc[0]
                 export_mode = "調課"
                 n_cls, n_sub = str(cB["班級名稱"]).strip(), str(cB["科目"]).strip()
@@ -322,6 +358,8 @@ with tab3:
 
         if can_export:
             row_item = {
+                "teacher": tA,
+                "date_obj": date_A,
                 "o_m": str(date_A.month), "o_d": str(date_A.day), "o_w": dA,
                 "o_p": pA.replace("第", "").replace("節", ""),
                 "o_cls": str(cA["班級名稱"]).strip(), "o_sub": str(cA["科目"]).strip(),
@@ -330,10 +368,57 @@ with tab3:
                 "n_p": pB.replace("第", "").replace("節", ""),
                 "n_cls": n_cls, "n_sub": n_sub,
             }
-            doc_file = generate_doc(tA, leave_type, date_A, date_B, [row_item])
-            st.download_button(
-                label=f"📄 下載 {tA} 教師調代課單（{export_mode}）",
-                data=doc_file,
-                file_name=f"教師調代課單_{tA}_{date_A.month}{date_A.day}.docx",
-                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            if st.button(f"➕ 加入調代課單清單（{export_mode}：星期{dA}{pA} → 星期{dB}{pB}）"):
+                st.session_state.cart.append(row_item)
+                st.toast(f"已加入清單！目前共 {len(st.session_state.cart)} 節課。")
+                st.rerun()
+
+    # --- 待列印的調代課單清單區 ---
+    st.divider()
+    st.subheader(f"📋 調代課單待印清單（目前共 {len(st.session_state.cart)} 筆）")
+
+    if st.session_state.cart:
+        default_name = st.session_state.cart[0]["teacher"]
+        c_info1, c_info2, c_info3, c_info4 = st.columns([1.2, 1.8, 1.2, 1.2])
+        with c_info1:
+            form_teacher = st.text_input("請假教師姓名", value=default_name)
+        with c_info2:
+            leave_type = st.radio("假別", ["事假", "病假", "公假", "其他"], horizontal=True)
+        with c_info3:
+            dates_in_cart = [x["date_obj"] for x in st.session_state.cart]
+            form_start = st.date_input("請假起日", value=min(dates_in_cart))
+        with c_info4:
+            form_end = st.date_input("請假迄日", value=max(dates_in_cart))
+
+        # 顯示清單明細與單筆刪除按鈕
+        for i, item in enumerate(st.session_state.cart):
+            cols = st.columns([8, 1])
+            cols[0].write(
+                f"**{i+1}. [{item['mode']}]** 原：{item['o_m']}/{item['o_d']} ({item['o_w']}) 第{item['o_p']}節 "
+                f"{item['o_cls']} {item['o_sub']} → "
+                f"調/代：{item['n_m']}/{item['n_d']} ({item['n_w']}) 第{item['n_p']}節 {item['n_cls']} {item['n_sub']}"
             )
+            if cols[1].button("🗑️ 移除", key=f"del_{i}"):
+                st.session_state.cart.pop(i)
+                st.rerun()
+
+        if len(st.session_state.cart) > 5:
+            pages = (len(st.session_state.cart) + 4) // 5
+            st.info(f"ℹ️ 超過 5 節課，系統將自動幫您分成 **{pages} 頁**（每頁 5 格，格式完全一致）。")
+
+        btn_col1, btn_col2 = st.columns([2, 1])
+        with btn_col1:
+            doc_file = generate_doc(form_teacher, leave_type, form_start, form_end, st.session_state.cart)
+            st.download_button(
+                label=f"📄 下載 {form_teacher} 教師調代課單（共 {len(st.session_state.cart)} 節）",
+                data=doc_file,
+                file_name=f"教師調代課單_{form_teacher}_{form_start.month}{form_start.day}.docx",
+                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                type="primary",
+            )
+        with btn_col2:
+            if st.button("🧹 清空清單"):
+                st.session_state.cart = []
+                st.rerun()
+    else:
+        st.caption("目前清單是空的。請在上方選好課程並檢測無衝堂後，點擊「➕ 加入調代課單清單」，即可一次合併產生多節調代課單！")
