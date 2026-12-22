@@ -4,14 +4,14 @@ import pandas as pd
 import streamlit as st
 
 st.set_page_config(
-    page_title="臺中市立大甲高中 115-1 課表衝堂檢測與調課系統",
+    page_title="臺中市立大甲高中 115-1 調課系統",
     page_icon="📅",
     layout="wide",
 )
 
 # ====== 請在這裡填入你的 Google 試算表 ID ======
 SHEET_ID = "1E1llyQNjgryN6TthPAucm2bTSH9gDrbO"
-SHEET_NAME = "調課檔案-1xlsx"
+SHEET_NAME = "調課檔案-1"
 # ================================================
 
 
