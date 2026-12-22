@@ -364,52 +364,6 @@ def resolve_teacher_title(raw_title: str) -> str:
     return t
 
 
-def build_teacher_hours_summary(df_all: pd.DataFrame) -> pd.DataFrame:
-    """整理全校每位老師的排課總數、基本鐘點、減授、超鐘點等資訊。"""
-    teachers = sorted(
-        [t for t in df_all["教師姓名"].unique() if t and t != "(無指定教師/跑班)"]
-    )
-    rows = []
-    for t in teachers:
-        sub = df_all[df_all["教師姓名"] == t]
-        first = sub.iloc[0]
-        dept = first.get("科別", "") or "—"
-        code = first.get("教師代碼", "") or "—"
-        raw_title = first.get("身分別", "") or first.get("職稱", "")
-        title = resolve_teacher_title(raw_title)
-
-        total_hours = len(sub)
-        calc_overtime = (
-            int(sub["節數類型"].str.contains("超鐘點", na=False).sum())
-            if "節數類型" in sub.columns
-            else 0
-        )
-
-        basic_hours = first.get("基本鐘點", "") if "基本鐘點" in sub.columns else ""
-        reduce_hours = first.get("減授", "") if "減授" in sub.columns else ""
-        sheet_overtime = (
-            (first.get("超鐘點", "") if "超鐘點" in sub.columns else "")
-            or (first.get("超鐘數", "") if "超鐘數" in sub.columns else "")
-        )
-        final_overtime = sheet_overtime if sheet_overtime != "" else calc_overtime
-        part_time = first.get("兼課", "") if "兼課" in sub.columns else ""
-
-        rows.append(
-            {
-                "科別": dept,
-                "教師代碼": code,
-                "教師姓名": t,
-                "職稱/身分別": title,
-                "排課總數": total_hours,
-                "基本鐘點": basic_hours if basic_hours != "" else "—",
-                "減授": reduce_hours if reduce_hours != "" else "—",
-                "超鐘點": final_overtime,
-                "兼課": part_time if part_time != "" else "—",
-            }
-        )
-    return pd.DataFrame(rows)
-
-
 def render_teacher_summary(df_all: pd.DataFrame, teacher_name: str):
     sub = df_all[df_all["教師姓名"] == teacher_name]
     if len(sub) == 0:
@@ -957,7 +911,7 @@ st.markdown(
     <div class="hero-banner">
         <div>
             <div class="hero-title">📅 臺中市立大甲高中 115-1 課表查詢與調代課系統</div>
-            <div class="hero-sub">教學組課務查詢｜個人與班級課表檢視｜調代課單自動產出｜教師鐘點統計</div>
+            <div class="hero-sub">教學組課務查詢｜個人與班級課表檢視｜調代課單自動產出</div>
         </div>
     </div>
     """,
@@ -1250,12 +1204,11 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
                                     st.rerun()
 
 
-# ---------- 四大功能頁籤 ----------
-tab_swap, tab_teacher, tab_class, tab_hours = st.tabs([
+# ---------- 三大功能頁籤 ----------
+tab_swap, tab_teacher, tab_class = st.tabs([
     "🔄 調代課查詢及出單",
     "👨‍🏫 各科教師課表查詢",
     "🏫 各班級課表查詢",
-    "📊 教師鐘點統計總表",
 ])
 
 # ==================== 分頁 1：調代課查詢及出單 ====================
@@ -1569,44 +1522,6 @@ with tab_class:
                         f"<div class='tt-badge'>{rw['教室/備註']}</div></div>",
                         unsafe_allow_html=True,
                     )
-
-# ==================== 分頁 4：教師鐘點統計總表 ====================
-with tab_hours:
-    st.subheader("📊 教師鐘點統計總表")
-    df_hours = build_teacher_hours_summary(df_total)
-
-    hc1, hc2, hc3 = st.columns([1.2, 1.5, 1.2])
-    with hc1:
-        h_dept = st.selectbox("篩選科別", dept_list, index=0, key="h_dept")
-    with hc2:
-        h_search = st.text_input("搜尋教師姓名（關鍵字）", value="", key="h_search")
-
-    df_show = df_hours.copy()
-    if h_dept != "全部科別":
-        df_show = df_show[df_show["科別"] == h_dept]
-    if h_search.strip():
-        df_show = df_show[df_show["教師姓名"].str.contains(h_search.strip(), na=False)]
-
-    with hc3:
-        st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
-        csv_bytes = df_show.to_csv(index=False).encode("utf-8-sig")
-        st.download_button(
-            label="📥 下載總表 (CSV / Excel)",
-            data=csv_bytes,
-            file_name=f"教師鐘點統計總表_{now_tw.strftime('%Y%m%d')}.csv",
-            mime="text/csv",
-            use_container_width=True,
-        )
-
-    st.caption(
-        f"目前顯示 **{len(df_show)}** 位教師（排課總數合計：**{int(df_show['排課總數'].sum())}** 節）｜欄位優先讀取試算表填寫值，未填寫則由系統依「節數類型」自動統計超鐘點。"
-    )
-    st.dataframe(
-        df_show,
-        use_container_width=True,
-        hide_index=True,
-        height=600,
-    )
 
 # ---------- 頁面底部警語與創作者聯絡資訊 ----------
 st.markdown(
