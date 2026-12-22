@@ -228,10 +228,12 @@ def get_courses(name, day, period):
     return df_sched[cond]
 
 st.title("📅 臺中市立大甲高中 115-1 課表查詢與調課系統")
+st.caption("創作者：余鼎元")
 
 if st.sidebar.button("🔄 立即同步最新課表"):
     st.cache_data.clear()
     st.rerun()
+st.sidebar.caption("創作者：余鼎元")
 
 tab1, tab2, tab3 = st.tabs(["👨‍🏫 教師課表查詢", "🏫 班級課表查詢", "🔄 調課衝堂檢測 & 產單"])
 depts = ["全部"] + sorted(df_teacher["科別"].dropna().astype(str).unique().tolist())
@@ -262,11 +264,11 @@ with tab2:
 with tab3:
     col1, col2 = st.columns(2)
     with col1:
-        st.subheader("原課程 A")
+        st.subheader("原課程 A（請假教師）")
         dept_A = st.selectbox("篩選科別 A", depts, key="dept_A")
         t_df_A = df_teacher if dept_A == "全部" else df_teacher[df_teacher["科別"].astype(str) == dept_A]
         t_opts_A = ["請選擇"] + sorted(t_df_A["教師姓名"].dropna().astype(str).unique().tolist())
-        tA = st.selectbox("原教師 A", t_opts_A, key="tA")
+        tA = st.selectbox("原教師 A（請假教師）", t_opts_A, key="tA")
         date_A = st.date_input("原課程日期", value=datetime.date.today(), key="date_A")
         dA = st.selectbox("原星期", DAYS, key="dA")
         pA = st.selectbox("原節次", PERIODS, key="pA")
@@ -422,3 +424,7 @@ with tab3:
                 st.rerun()
     else:
         st.caption("目前清單是空的。請在上方選好課程並檢測無衝堂後，點擊「➕ 加入調代課單清單」，即可一次合併產生多節調代課單！")
+
+# --- 頁尾警語 ---
+st.divider()
+st.warning("⚠️ **調課僅供參考，仍需與教務處確認。**")
