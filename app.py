@@ -171,7 +171,7 @@ st.markdown(
         display: none !important;
     }}
 
-    /* ===== 響應式橫向捲動週課表（教師/班級查詢用，手機不拆直排） ===== */
+    /* ===== 響應式橫向捲動週課表（教師/班級查詢用，深淺模式文字皆清晰） ===== */
     .tt-table-wrap {{
         width: 100%;
         overflow-x: auto;
@@ -186,10 +186,11 @@ st.markdown(
         min-width: 720px;
         border-collapse: collapse;
         table-layout: fixed;
+        color: #1f2328 !important;
     }}
     table.tt-grid th {{
         background: #f0f4f8;
-        color: #1f2328;
+        color: #1f2328 !important;
         font-weight: 800;
         text-align: center;
         padding: 12px 6px;
@@ -206,20 +207,21 @@ st.markdown(
         vertical-align: middle;
         height: 92px;
         line-height: 1.4;
+        color: #1f2328 !important;
     }}
     table.tt-grid td.period-cell {{
         background: #fafbfc;
         font-weight: 700;
-        color: #24292f;
+        color: #24292f !important;
         white-space: nowrap;
     }}
     table.tt-grid td.empty-cell {{
         background: #fafbfc;
-        color: #8c959f;
+        color: #8c959f !important;
     }}
     table.tt-grid tr.noon-row td {{
         background: #1f2328;
-        color: #ffffff;
+        color: #ffffff !important;
         font-weight: 700;
         font-size: 0.9em;
         height: 28px;
@@ -241,42 +243,42 @@ st.markdown(
     .tt-empty {{
         border: 1px dashed #d0d7de;
         background-color: #fafbfc;
-        color: #8c959f;
+        color: #8c959f !important;
     }}
     .tt-green {{
         border: 1.5px solid #2da44e;
         background-color: #dafbe1;
-        color: #116329;
+        color: #116329 !important;
     }}
     .tt-red {{
         border: 1.5px solid #cf222e;
         background-color: #ffebe9;
-        color: #82071e;
+        color: #82071e !important;
     }}
     .tt-blue {{
         border: 2px solid #0969da;
         background-color: #ddf4ff;
-        color: #0550ae;
+        color: #0550ae !important;
     }}
     .tt-done {{
         border: 1.5px solid #8250df;
         background-color: #fbefff;
-        color: #512a97;
+        color: #512a97 !important;
     }}
     .tt-warn {{
         border: 1.5px solid #bf8700;
         background-color: #fff8c5;
-        color: #7d4e00;
+        color: #7d4e00 !important;
     }}
     .tt-banned {{
         border: 1.5px solid #6e7781;
         background-color: #eaeef2;
-        color: #424a53;
+        color: #424a53 !important;
     }}
     .tt-normal {{
         border: 1px solid #d0d7de;
         background-color: #ffffff;
-        color: #24292f;
+        color: #24292f !important;
     }}
     .tt-subj {{
         font-weight: 700;
@@ -299,7 +301,7 @@ st.markdown(
     }}
     .noon-label {{
         background: #1f2328;
-        color: #ffffff;
+        color: #ffffff !important;
         font-size: 0.85em;
         font-weight: 700;
         padding: 2px 14px;
@@ -308,14 +310,18 @@ st.markdown(
         margin-top: -12px;
     }}
     .teacher-info-box {{
-        background: #f6f8fa;
-        border: 1px solid #d0d7de;
+        background: #f0f7ff;
+        color: #1f2328 !important;
+        border: 1px solid #b6d4fe;
         border-left: 5px solid #0969da;
         border-radius: 8px;
         padding: 10px 16px;
         margin: 8px 0 14px 0;
         font-size: 0.98em;
         line-height: 1.6;
+    }}
+    .teacher-info-box b, .teacher-info-box span {{
+        color: #0b3c5d !important;
     }}
     .footer-warning {{
         margin-top: 28px;
@@ -326,7 +332,7 @@ st.markdown(
         text-align: center;
         font-weight: 700;
         font-size: 1.05em;
-        color: #7d4e00;
+        color: #7d4e00 !important;
         line-height: 1.7;
     }}
     .footer-credit {{
@@ -1028,7 +1034,7 @@ if "selected_orig_lbl" not in st.session_state:
 if "last_teacher_a" not in st.session_state:
     st.session_state.last_teacher_a = "請選擇"
 
-# ---------- 置頂滿版標題橫幅與即時跳動時鐘 ----------
+# ---------- 置頂滿版標題橫幅與科技風霓虹電子鐘 ----------
 now_tw = datetime.now(TW_TZ)
 st.markdown(
     """
@@ -1044,36 +1050,106 @@ st.markdown(
 
 components.html(
     """
-    <div id="live-clock" style="
-        font-family: 'Microsoft JhengHei', sans-serif;
-        font-size: 16px;
-        font-weight: 700;
-        color: #1f2937;
-        background: #f0f4f8;
-        padding: 8px 14px;
-        border-radius: 8px;
-        border-left: 5px solid #0969da;
-        display: inline-block;
-        max-width: 100%;
-        box-sizing: border-box;
-    "></div>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@600;800&display=swap');
+        body { margin: 0; padding: 2px 0; background: transparent; }
+        .clock-wrap {
+            display: inline-flex;
+            align-items: center;
+            gap: 14px;
+            background: linear-gradient(135deg, #0b132b 0%, #1c2541 55%, #0f3460 100%);
+            border: 1.5px solid rgba(56, 189, 248, 0.55);
+            box-shadow: 0 0 16px rgba(56, 189, 248, 0.28), inset 0 0 10px rgba(14, 165, 233, 0.15);
+            border-radius: 12px;
+            padding: 10px 18px;
+            font-family: 'Microsoft JhengHei', sans-serif;
+            max-width: 100%;
+            box-sizing: border-box;
+        }
+        .pulse-dot {
+            width: 10px;
+            height: 10px;
+            border-radius: 50%;
+            background: #22d3ee;
+            box-shadow: 0 0 10px #22d3ee, 0 0 20px #06b6d4;
+            animation: pulse 1.2s infinite ease-in-out;
+            flex-shrink: 0;
+        }
+        @keyframes pulse {
+            0%, 100% { transform: scale(1); opacity: 1; }
+            50% { transform: scale(1.35); opacity: 0.45; }
+        }
+        .date-box {
+            color: #cbd5e1;
+            font-size: 13.5px;
+            font-weight: 700;
+            letter-spacing: 0.8px;
+            border-right: 1px solid rgba(148, 163, 184, 0.35);
+            padding-right: 14px;
+            line-height: 1.3;
+        }
+        .date-tag {
+            color: #38bdf8;
+            font-size: 11px;
+            letter-spacing: 1.5px;
+            font-weight: 800;
+        }
+        .time-box {
+            display: flex;
+            align-items: baseline;
+            gap: 4px;
+            font-family: 'Orbitron', 'Courier New', monospace;
+            color: #e0f2fe;
+            text-shadow: 0 0 8px rgba(56, 189, 248, 0.85), 0 0 18px rgba(14, 165, 233, 0.55);
+        }
+        .hm {
+            font-size: 24px;
+            font-weight: 800;
+            letter-spacing: 2px;
+        }
+        .sec {
+            font-size: 14px;
+            font-weight: 600;
+            color: #38bdf8;
+            background: rgba(56, 189, 248, 0.14);
+            border: 1px solid rgba(56, 189, 248, 0.4);
+            border-radius: 5px;
+            padding: 1px 6px;
+            margin-left: 2px;
+        }
+    </style>
+    <div class="clock-wrap">
+        <div class="pulse-dot"></div>
+        <div class="date-box">
+            <div class="date-tag">LIVE · TAIPEI</div>
+            <div id="c-date">----/--/--</div>
+        </div>
+        <div class="time-box">
+            <span class="hm" id="c-hm">--:--</span>
+            <span class="sec" id="c-sec">--</span>
+        </div>
+    </div>
     <script>
     function updateClock() {
         const now = new Date();
-        const opts = {
+        const dateFmt = new Intl.DateTimeFormat('zh-TW', {
             timeZone: 'Asia/Taipei',
-            year: 'numeric', month: '2-digit', day: '2-digit',
-            hour: '2-digit', minute: '2-digit', second: '2-digit',
-            hour12: false, weekday: 'short'
-        };
-        const str = new Intl.DateTimeFormat('zh-TW', opts).format(now);
-        document.getElementById('live-clock').innerText = '🕒 現在時間：' + str + '（臺灣時間）';
+            year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'short'
+        }).format(now);
+        const timeParts = new Intl.DateTimeFormat('en-GB', {
+            timeZone: 'Asia/Taipei',
+            hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
+        }).formatToParts(now);
+        const get = t => timeParts.find(p => p.type === t).value;
+        document.getElementById('c-date').innerText = dateFmt;
+        document.getElementById('c-hm').innerText = get('hour') + ':' + get('minute');
+        document.getElementById('c-sec').innerText = get('second');
     }
     updateClock();
     setInterval(updateClock, 1000);
     </script>
     """,
-    height=50,
+    height=68,
 )
 
 try:
