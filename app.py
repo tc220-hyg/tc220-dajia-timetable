@@ -1,16 +1,22 @@
+import base64
 from datetime import date, datetime, time, timedelta, timezone
-from io import BytesIO
 import html
+from io import BytesIO
 import re
+import uuid
 from docx import Document
 from docx.enum.table import WD_ALIGN_VERTICAL, WD_ROW_HEIGHT_RULE, WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
 from docx.shared import Cm, Pt
+from google.oauth2.service_account import Credentials
+import gspread
 import pandas as pd
+from PIL import Image
 import streamlit as st
 import streamlit.components.v1 as components
+from streamlit_drawable_canvas import st_canvas
 
 st.set_page_config(
     page_title="臺中市立大甲高中 115-1 課表查詢與調代課系統",
@@ -21,6 +27,7 @@ st.set_page_config(
 # ====== Google 雲端試算表設定 ======
 SHEET_ID = "18oVgJOtDWjAAFq2uWc-y8qDnzvnmz_NH64piQFgiJus"
 SHEET_GID = "1611919041"
+SWAP_SHEET_NAME = "調代課紀錄"
 # ====================================
 
 PERIODS = [
@@ -61,7 +68,7 @@ PERIOD_SHORT = {
 }
 TW_TZ = timezone(timedelta(hours=8))
 
-# ---------- 側邊欄：字體與字型自訂 ----------
+# ---------- 側邊欄：字體與字型自訂 + 網站網址設定 ----------
 with st.sidebar:
     st.header("🎨 顯示設定")
     font_choice = st.selectbox(
@@ -74,6 +81,13 @@ with st.sidebar:
         "調代課單 Word 字型",
         ["標楷體", "微軟正黑體", "新細明體"],
         index=0,
+    )
+    st.divider()
+    st.header("🔗 線上簽署網址設定")
+    app_base_url = st.text_input(
+        "你的網站網址（用來產生完整簽署連結）",
+        value="",
+        placeholder="例如：https://djsh-swap.streamlit.app",
     )
 
 FONT_CSS_MAP = {
@@ -465,6 +479,36 @@ def load_timetable_from_gsheet(sheet_id: str, gid: str):
     return df
 
 
+# ---------- Google 試算表寫入與簽名處理輔助函數 ----------
+def get_swap_worksheet():
+    """使用 Streamlit Secrets 裡存放的 Service Account 連線至「調代課紀錄」工作表。"""
+    scopes = ["https://www.googleapis.com/auth/spreadsheets"]
+    creds = Credentials.from_service_account_info(
+        st.secrets["gcp_service_account"], scopes=scopes
+    )
+    client = gspread.authorize(creds)
+    sh = client.open_by_key(SHEET_ID)
+    return sh.worksheet(SWAP_SHEET_NAME)
+
+
+def canvas_to_base64(image_data) -> str:
+    """將手寫簽名畫布轉成輕量 PNG Base64 字串，避免超過 Google 試算表儲存格上限。"""
+    img = Image.fromarray(image_data.astype("uint8"), "RGBA")
+    img.thumbnail((320, 120))
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("utf-8")
+
+
+def get_teacher_code(df_all: pd.DataFrame, teacher_name: str) -> str:
+    if "教師代碼" not in df_all.columns or not teacher_name:
+        return ""
+    sub = df_all[df_all["教師姓名"] == teacher_name]
+    if len(sub) == 0:
+        return ""
+    return str(sub.iloc[0].get("教師代碼", "")).strip()
+
+
 def resolve_teacher_title(raw_title: str) -> str:
     t = str(raw_title).strip()
     admin_keywords = [
@@ -627,6 +671,19 @@ def set_cell_width(cell, cm_val):
     tcW.set(qn("w:type"), "dxa")
 
 
+def set_cell_signature_image(cell, b64_sig: str):
+    """將 Base64 簽名圖嵌入 Word 簽章欄位中。"""
+    cell.text = ""
+    cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+    p = cell.paragraphs[0]
+    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p.paragraph_format.space_before = Pt(0)
+    p.paragraph_format.space_after = Pt(0)
+    run = p.add_run()
+    img_bytes = base64.b64decode(b64_sig)
+    run.add_picture(BytesIO(img_bytes), width=Cm(2.8))
+
+
 def generate_swap_docx(
     teacher_name: str,
     leave_type: str,
@@ -635,7 +692,7 @@ def generate_swap_docx(
     items: list,
     font_name: str = "標楷體",
 ) -> BytesIO:
-    """精準限制於單頁 A4 橫向（29.7 x 21.0 cm），自動依原課程日期排序，每頁固定 5 節。"""
+    """精準限制於單頁 A4 橫向（29.7 x 21.0 cm），自動依原課程日期排序，每頁固定 5 節。支援內嵌簽名圖。"""
     sorted_items = sort_swap_items(items)
     doc = Document()
 
@@ -813,7 +870,14 @@ def generate_swap_docx(
                         size_pt=11,
                     )
 
-                set_cell_text(table.cell(row_idx, 13), "", font_name=font_name, size_pt=11)
+                sig_b64 = it.get("sig_b64", "")
+                if sig_b64:
+                    try:
+                        set_cell_signature_image(table.cell(row_idx, 13), sig_b64)
+                    except Exception:
+                        set_cell_text(table.cell(row_idx, 13), "(簽名圖檔錯誤)", font_name=font_name, size_pt=9)
+                else:
+                    set_cell_text(table.cell(row_idx, 13), "", font_name=font_name, size_pt=11)
             else:
                 for ci in range(14):
                     val = "□調課\n□代課" if ci == 6 else ""
@@ -913,6 +977,13 @@ def build_printable_html(
                 else:
                     subj_td = f"<td>{tgt_subj}</td>"
 
+                sig_b64 = it.get("sig_b64", "")
+                sig_td = (
+                    f"<td><img src='data:image/png;base64,{sig_b64}' style='max-height:48px;max-width:95%;'/></td>"
+                    if sig_b64
+                    else "<td></td>"
+                )
+
                 body_rows.append(
                     f"<tr>"
                     f"<td>{od.month}</td><td>{od.day}</td><td>{html.escape(it['orig_day'])}</td>"
@@ -923,7 +994,7 @@ def build_printable_html(
                     f"<td>{td.month}</td><td>{td.day}</td><td>{html.escape(it['tgt_day'])}</td>"
                     f"<td>{html.escape(PERIOD_SHORT.get(it['tgt_period'], it['tgt_period']))}</td>"
                     f"<td>{html.escape(it['tgt_class'])}</td>"
-                    f"{subj_td}<td></td>"
+                    f"{subj_td}{sig_td}"
                     f"</tr>"
                 )
             else:
@@ -1024,6 +1095,132 @@ def build_printable_html(
     """
 
 
+# ---------- 讀取課表資料 ----------
+try:
+    df_total = load_timetable_from_gsheet(SHEET_ID, SHEET_GID)
+except Exception as e:
+    st.error("無法讀取 Google 雲端試算表！請確認 SHEET_ID 與「知道連結的任何人均可檢視」權限。")
+    st.code(str(e))
+    st.stop()
+
+if "教師姓名" not in df_total.columns:
+    st.error("找不到「教師姓名」欄位！實際抓到的欄位：")
+    st.write(list(df_total.columns))
+    st.stop()
+
+# ---------- 專屬線上簽署模式（網址帶有 ?id=單號 時觸發） ----------
+query_id = st.query_params.get("id", None)
+if query_id:
+    st.markdown(
+        """
+        <div class="hero-banner">
+            <div>
+                <div class="hero-title">✍️ 臺中市立大甲高中 教師調代課線上簽署</div>
+                <div class="hero-sub">防誤簽保護模式｜請核對身份後再進行電子手寫簽名</div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    st.markdown(f"#### 單號：`{query_id}`")
+
+    try:
+        ws = get_swap_worksheet()
+        records = ws.get_all_records()
+    except Exception as e:
+        st.error("無法連線至 Google 試算表「調代課紀錄」，請確認 Streamlit Secrets 與工作表權限設定。")
+        st.code(str(e))
+        st.stop()
+
+    matches = [
+        (i + 2, r) for i, r in enumerate(records) if str(r.get("單號", "")).strip() == query_id
+    ]
+    if not matches:
+        st.error("找不到這筆調代課單號，請確認連結是否正確或已被刪除。")
+        st.stop()
+
+    for row_idx, r in matches:
+        target_teacher = str(r.get("對方教師", "")).strip()
+        status = str(r.get("狀態", "")).strip()
+
+        st.markdown("---")
+        st.info(
+            f"**請假教師**：{r.get('請假教師', '')}（{r.get('假別', '')}）  \n"
+            f"**原課程**：{r.get('原日期', '')} (星期{r.get('原星期', '')}) {r.get('原節次', '')}｜{r.get('原班級', '')} {r.get('原科目', '')}  \n"
+            f"**調/代課程**：{r.get('目標日期', '')} (星期{r.get('目標星期', '')}) {r.get('目標節次', '')}｜{r.get('目標班級', '')} {r.get('目標科目', '')}  \n"
+            f"**待簽署教師**：**{target_teacher or '未指定'}** ｜ **目前狀態**：`{status}`"
+        )
+
+        if status == "已簽署":
+            st.success(f"✅ 已於 **{r.get('簽署時間', '')}** 完成簽署！")
+            if r.get("簽名圖Base64"):
+                try:
+                    sig_bytes = base64.b64decode(r["簽名圖Base64"])
+                    st.image(sig_bytes, caption="已存檔之電子簽名", width=220)
+                except Exception:
+                    pass
+            continue
+
+        # ===== 防誤簽機制：核對教師代碼或姓名 =====
+        expected_code = get_teacher_code(df_total, target_teacher)
+        st.markdown("##### 🔒 步驟 1：身分驗證（防止連結傳錯被誤簽）")
+        if expected_code:
+            user_verify = st.text_input(
+                f"請輸入「{target_teacher}」老師的 **教師代碼** 以解鎖簽名板：",
+                key=f"verify_code_{row_idx}",
+                type="password",
+            )
+            verified = (user_verify.strip().upper() == expected_code.upper())
+            if user_verify and not verified:
+                st.error("❌ 教師代碼不符，請重新確認！")
+        else:
+            user_verify = st.text_input(
+                f"本筆未查到教師代碼，請完整輸入您的姓名（`{target_teacher}`）以解鎖簽名板：",
+                key=f"verify_name_{row_idx}",
+            )
+            verified = (user_verify.strip() == target_teacher) if target_teacher else False
+            if user_verify and not verified:
+                st.error("❌ 輸入姓名與待簽署教師不符！")
+
+        if verified:
+            st.success("✅ 身分驗證通過！請於下方框內簽名。")
+            st.markdown("##### ✍️ 步驟 2：手寫簽名（滑鼠或手機觸控皆可）")
+            canvas = st_canvas(
+                stroke_width=3,
+                stroke_color="#000000",
+                background_color="#FFFFFF",
+                height=140,
+                width=380,
+                drawing_mode="freedraw",
+                key=f"sig_canvas_{row_idx}",
+            )
+            if st.button(f"✅ 確認同意並送出簽名（{target_teacher}）", key=f"sig_submit_{row_idx}", type="primary"):
+                if canvas.image_data is None or (canvas.image_data[:, :, :3].mean() > 254.5):
+                    st.warning("⚠️ 您尚未簽名！請在白色框內簽名後再送出。")
+                else:
+                    b64_sig = canvas_to_base64(canvas.image_data)
+                    now_str = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M")
+                    # 更新狀態(R=18)、簽署時間(S=19)、簽名圖Base64(T=20)
+                    ws.update_cell(row_idx, 18, "已簽署")
+                    ws.update_cell(row_idx, 19, now_str)
+                    ws.update_cell(row_idx, 20, b64_sig)
+                    st.success("🎉 簽署完成！感謝您的協助。")
+                    st.rerun()
+
+    st.markdown(
+        """
+        <div class='footer-warning'>
+            ⚠️ 本系統由衛生組基於資訊興趣開發，方便同仁輔助使用，非教學組官方系統。<br>
+            <span style='font-size:0.92em;font-weight:500;'>
+                正式調代課規定與最終課務仍以教學組公告及核准為準。
+            </span>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    st.stop()
+
+
 # ---------- 初始化 Session State ----------
 if "swap_cart" not in st.session_state:
     st.session_state.swap_cart = []
@@ -1033,6 +1230,8 @@ if "selected_orig_lbl" not in st.session_state:
     st.session_state.selected_orig_lbl = "請選擇"
 if "last_teacher_a" not in st.session_state:
     st.session_state.last_teacher_a = "請選擇"
+if "last_created_id" not in st.session_state:
+    st.session_state.last_created_id = ""
 
 # ---------- 置頂滿版標題橫幅與科技風霓虹電子鐘 ----------
 now_tw = datetime.now(TW_TZ)
@@ -1041,7 +1240,7 @@ st.markdown(
     <div class="hero-banner">
         <div>
             <div class="hero-title">📅 臺中市立大甲高中 115-1 課表查詢與調代課系統</div>
-            <div class="hero-sub">個人與班級課表檢視｜調代課單自動排序與產出（輔助工具，非教學組官方系統）</div>
+            <div class="hero-sub">個人與班級課表檢視｜調代課單自動排序與產出（支援線上簽署＋防誤簽保護）</div>
         </div>
     </div>
     """,
@@ -1151,18 +1350,6 @@ components.html(
     """,
     height=68,
 )
-
-try:
-    df_total = load_timetable_from_gsheet(SHEET_ID, SHEET_GID)
-except Exception as e:
-    st.error("無法讀取 Google 雲端試算表！請確認 SHEET_ID 與「知道連結的任何人均可檢視」權限。")
-    st.code(str(e))
-    st.stop()
-
-if "教師姓名" not in df_total.columns:
-    st.error("找不到「教師姓名」欄位！實際抓到的欄位：")
-    st.write(list(df_total.columns))
-    st.stop()
 
 has_dept = "科別" in df_total.columns
 if has_dept:
@@ -1365,6 +1552,7 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
                                     "orig_class": orig_class, "orig_subject": orig_subject,
                                     "tgt_date": cell_tgt_date, "tgt_day": d, "tgt_period": p,
                                     "tgt_class": orig_class, "tgt_subject": "空堂強行調課",
+                                    "tgt_teacher": "",
                                 })
                                 st.rerun()
                 else:
@@ -1400,6 +1588,7 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
                                         "orig_class": orig_class, "orig_subject": orig_subject,
                                         "tgt_date": cell_tgt_date, "tgt_day": d, "tgt_period": p,
                                         "tgt_class": orig_class, "tgt_subject": subj,
+                                        "tgt_teacher": other_t,
                                     })
                                     st.rerun()
                         else:
@@ -1439,6 +1628,7 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
                                         "orig_class": orig_class, "orig_subject": orig_subject,
                                         "tgt_date": cell_tgt_date, "tgt_day": d, "tgt_period": p,
                                         "tgt_class": orig_class, "tgt_subject": subj,
+                                        "tgt_teacher": other_t,
                                     })
                                     st.rerun()
 
@@ -1622,7 +1812,7 @@ with tab_swap:
                                     if st.button("選這節請假", key=f"pick_orig_{teacher_a}_{d}_{p}_{rw['班級名稱']}", use_container_width=True):
                                         show_swap_dialog(df_total, teacher_a, rw, orig_date, tgt_week_date)
 
-    # ---------- 待印清單：直接列印、Word 下載 ----------
+    # ---------- 待印清單：送出線上簽署、直接列印、Word 下載 ----------
     st.divider()
     st.subheader(f"📋 調代課單待印清單（目前共 {len(st.session_state.swap_cart)} 筆）")
     st.caption("📌 系統會自動依「原課程日期與節次」由小到大排序；每張單據固定 5 節，超過 5 節（如 6 節）將自動拆分為兩張。")
@@ -1643,12 +1833,13 @@ with tab_swap:
         for idx, item in enumerate(st.session_state.swap_cart):
             rc1, rc2 = st.columns([5, 1])
             tag = "強行／未勾選" if item.get("force_swap") else item["swap_type"]
+            tgt_t_str = f"（{item.get('tgt_teacher')}）" if item.get("tgt_teacher") else ""
             with rc1:
                 st.markdown(
                     f"**{idx + 1}. [{tag}]** 原：{item['orig_date'].month}/{item['orig_date'].day} ({item['orig_day']}) "
                     f"{item['orig_period']} {item['orig_class']} {item['orig_subject']} "
                     f"→ 調/代：{item['tgt_date'].month}/{item['tgt_date'].day} ({item['tgt_day']}) "
-                    f"{item['tgt_period']} {item['tgt_class']} {item['tgt_subject']}"
+                    f"{item['tgt_period']} {item['tgt_class']} {item['tgt_subject']}{tgt_t_str}"
                 )
             with rc2:
                 if st.button("🗑️ 移除", key=f"del_{idx}"):
@@ -1666,7 +1857,7 @@ with tab_swap:
         docx_bytes = docx_buf.getvalue()
         docx_filename = f"{form_teacher or '教師'}_教師調代課單_{now_tw.strftime('%Y%m%d')}.docx"
 
-        bc1, bc2, bc3 = st.columns([2, 2, 1])
+        bc1, bc2, bc3, bc4 = st.columns([1.8, 1.8, 1.8, 1])
         with bc1:
             print_html = build_printable_html(
                 form_teacher or "請假教師",
@@ -1679,7 +1870,7 @@ with tab_swap:
             components.html(print_html, height=56)
         with bc2:
             st.download_button(
-                label=f"📄 下載 Word 調代課單（共 {len(st.session_state.swap_cart)} 節）",
+                label=f"📄 下載 Word 單（{len(st.session_state.swap_cart)} 節）",
                 data=docx_bytes,
                 file_name=docx_filename,
                 mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -1687,11 +1878,125 @@ with tab_swap:
                 use_container_width=True,
             )
         with bc3:
-            if st.button("🧹 清空清單", use_container_width=True):
+            if st.button("📤 送出線上簽署申請", use_container_width=True):
+                try:
+                    ws = get_swap_worksheet()
+                    new_id = f"SWAP-{now_tw.strftime('%Y%m%d')}-{uuid.uuid4().hex[:4].upper()}"
+                    now_str = now_tw.strftime("%Y/%m/%d %H:%M")
+                    rows_to_add = []
+                    for it in st.session_state.swap_cart:
+                        rows_to_add.append([
+                            new_id,
+                            now_str,
+                            form_teacher or "請假教師",
+                            leave_type,
+                            leave_start.strftime("%Y/%m/%d"),
+                            leave_end.strftime("%Y/%m/%d"),
+                            it["orig_date"].strftime("%Y/%m/%d"),
+                            it["orig_day"],
+                            it["orig_period"],
+                            it["orig_class"],
+                            it["orig_subject"],
+                            it["tgt_date"].strftime("%Y/%m/%d"),
+                            it["tgt_day"],
+                            it["tgt_period"],
+                            it["tgt_class"],
+                            it["tgt_subject"],
+                            it.get("tgt_teacher", ""),
+                            "待簽署",
+                            "",
+                            "",
+                        ])
+                    ws.append_rows(rows_to_add)
+                    st.session_state.last_created_id = new_id
+                    st.success(f"🎉 已建立線上簽署單！單號：`{new_id}`")
+                except Exception as e:
+                    st.error("寫入 Google 試算表失敗，請確認 Streamlit Secrets 與工作表名稱是否為「調代課紀錄」。")
+                    st.code(str(e))
+        with bc4:
+            if st.button("🧹 清空", use_container_width=True):
                 st.session_state.swap_cart = []
                 st.rerun()
+
+        if st.session_state.last_created_id:
+            cid = st.session_state.last_created_id
+            base = app_base_url.rstrip("/")
+            share_link = f"{base}/?id={cid}" if base else f"/?id={cid}"
+            st.info(
+                f"🔗 **專屬簽署連結已產生！** 請傳給對方老師（透過 LINE 或校內 Mail）：\n\n"
+                f"`{share_link}`\n\n"
+                f"（若左方僅顯示 `/?id=...`，請在左側欄「網站網址設定」填入你的 Streamlit 網址即可產生完整連結。）"
+            )
     else:
         st.info("請先選擇教師與課程，再點選上方課表按鈕加入調代課單清單。")
+
+    # ---------- 查詢已送出單號進度 & 匯出含簽名 Word ----------
+    st.divider()
+    with st.expander("🔍 查詢線上簽署進度 ＆ 匯出已簽署 Word 調代課單"):
+        qc1, qc2 = st.columns([3, 1])
+        with qc1:
+            search_id = st.text_input("輸入單號（例如 SWAP-20261223-A1B2）", value=st.session_state.last_created_id)
+        with qc2:
+            st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
+            do_search = st.button("查詢進度", use_container_width=True)
+
+        if do_search and search_id.strip():
+            try:
+                ws = get_swap_worksheet()
+                recs = ws.get_all_records()
+                found = [r for r in recs if str(r.get("單號", "")).strip() == search_id.strip()]
+                if not found:
+                    st.warning("查無此單號紀錄。")
+                else:
+                    signed_items = []
+                    for r in found:
+                        st.markdown(
+                            f"- **原課**：{r.get('原日期')} ({r.get('原星期')}) {r.get('原節次')} {r.get('原班級')} {r.get('原科目')} "
+                            f"→ **對方**：{r.get('對方教師')}｜**狀態**：`{r.get('狀態')}` {r.get('簽署時間') or ''}"
+                        )
+                        od_parts = [int(x) for x in str(r.get("原日期", "")).split("/") if x.isdigit()]
+                        td_parts = [int(x) for x in str(r.get("目標日期", "")).split("/") if x.isdigit()]
+                        od = date(od_parts[0], od_parts[1], od_parts[2]) if len(od_parts) == 3 else now_tw.date()
+                        td = date(td_parts[0], td_parts[1], td_parts[2]) if len(td_parts) == 3 else now_tw.date()
+                        signed_items.append({
+                            "swap_type": "調課",
+                            "force_swap": False,
+                            "orig_date": od,
+                            "orig_day": str(r.get("原星期", "")),
+                            "orig_period": str(r.get("原節次", "")),
+                            "orig_class": str(r.get("原班級", "")),
+                            "orig_subject": str(r.get("原科目", "")),
+                            "tgt_date": td,
+                            "tgt_day": str(r.get("目標星期", "")),
+                            "tgt_period": str(r.get("目標節次", "")),
+                            "tgt_class": str(r.get("目標班級", "")),
+                            "tgt_subject": str(r.get("目標科目", "")),
+                            "sig_b64": str(r.get("簽名圖Base64", "")),
+                        })
+                    first_r = found[0]
+                    s_parts = [int(x) for x in str(first_r.get("起日", "")).split("/") if x.isdigit()]
+                    e_parts = [int(x) for x in str(first_r.get("迄日", "")).split("/") if x.isdigit()]
+                    s_dt = date(s_parts[0], s_parts[1], s_parts[2]) if len(s_parts) == 3 else now_tw.date()
+                    e_dt = date(e_parts[0], e_parts[1], e_parts[2]) if len(e_parts) == 3 else now_tw.date()
+
+                    signed_docx = generate_swap_docx(
+                        str(first_r.get("請假教師", "請假教師")),
+                        str(first_r.get("假別", "事假")),
+                        s_dt,
+                        e_dt,
+                        signed_items,
+                        font_name=docx_font_choice,
+                    )
+                    st.download_button(
+                        label="📥 匯出含簽名之 Word 調代課單",
+                        data=signed_docx.getvalue(),
+                        file_name=f"{first_r.get('請假教師', '教師')}_{search_id.strip()}_已簽署.docx",
+                        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                        type="primary",
+                    )
+            except Exception as e:
+                st.error("查詢失敗，請確認 Secrets 與試算表連線設定。")
+                st.code(str(e))
 
 # ==================== 分頁 2：各科教師課表查詢（RWD 左右滑動） ====================
 with tab_teacher:
