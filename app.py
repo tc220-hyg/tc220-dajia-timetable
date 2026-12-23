@@ -238,19 +238,19 @@ def load_hr_accounts():
 def upsert_user_password(
     user_code: str, new_raw_pwd: str, user_name: str = "", default_role: str = "教師"
 ):
-    """新增或更新使用者密碼（SHA-256 雜湊）到『人事帳號』工作表。"""
+    """新增或更新使用者密碼（直接儲存明碼，方便試算表檢視與管理）。"""
     sh = get_gsheet_workbook()
     ws_acc = sh.worksheet(ACCOUNT_SHEET_NAME)
     all_rows = ws_acc.get_all_values()
-    new_hash = hash_password(new_raw_pwd)
+    plain_pwd = new_raw_pwd.strip()
     now_str = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M")
 
     for r_i, row in enumerate(all_rows[1:], start=2):
         if row and row[0].strip() == user_code.strip():
-            ws_acc.update_cell(r_i, 2, new_hash)
+            ws_acc.update_cell(r_i, 2, plain_pwd)
             load_hr_accounts.clear()
             return
-    ws_acc.append_row([user_code.strip(), new_hash, user_name.strip(), default_role, now_str])
+    ws_acc.append_row([user_code.strip(), plain_pwd, user_name.strip(), default_role, now_str])
     load_hr_accounts.clear()
 
 
@@ -426,7 +426,8 @@ with st.sidebar:
                         for r in accs:
                             if str(r.get("帳號", "")).strip() == u:
                                 user_exists_in_sheet = True
-                                if str(r.get("密碼", "")).strip() in (p, in_hash):
+                                stored_p = str(r.get("密碼", "")).strip()
+                                if stored_p in (p, in_hash):
                                     matched.append(r)
                     except Exception:
                         pass
@@ -488,7 +489,7 @@ with st.sidebar:
                                 ch_p1.strip(),
                                 default_role=st.session_state.auth_role,
                             )
-                            st.success("✅ 密碼已更新！")
+                            st.success("✅ 密碼已更新！（試算表已同步為新密碼）")
                         except Exception as e:
                             st.error(f"更新失敗：{e}")
             if st.button("登出", use_container_width=True):
@@ -1366,6 +1367,8 @@ if "swap_cart" not in st.session_state:
     st.session_state.swap_cart = []
 if "swap_alert" not in st.session_state:
     st.session_state.swap_alert = None
+if "acc_alert" not in st.session_state:
+    st.session_state.acc_alert = None
 if "selected_orig_lbl" not in st.session_state:
     st.session_state.selected_orig_lbl = "請選擇"
 if "last_teacher_a" not in st.session_state:
@@ -2206,7 +2209,18 @@ if st.session_state.get("auth_user") and st.session_state.get("auth_role") != "�
     # --- 5. 帳號管理（僅最高管理員） ---
     if "👥 帳號管理" in tab_map:
         with tab_map["👥 帳號管理"]:
-            st.markdown("#### 新增帳號（密碼將自動加密儲存）")
+            # 顯示上一動（新增／刪除）保留下來的通知訊息
+            if st.session_state.acc_alert:
+                lv, msg = st.session_state.acc_alert
+                if lv == "success":
+                    st.success(msg)
+                elif lv == "warning":
+                    st.warning(msg)
+                else:
+                    st.error(msg)
+                st.session_state.acc_alert = None
+
+            st.markdown("#### 新增帳號（密碼將以明碼直接寫入雲端試算表）")
             ac1, ac2, ac3, ac4 = st.columns([1.2, 1.2, 1.2, 1.2])
             with ac1:
                 new_acc_u = st.text_input("新帳號", key="new_acc_u")
@@ -2216,31 +2230,38 @@ if st.session_state.get("auth_user") and st.session_state.get("auth_role") != "�
                 new_acc_n = st.text_input("姓名/職稱", key="new_acc_n")
             with ac4:
                 new_acc_r = st.selectbox("角色", ["人事", "課務編輯", "最高管理員", "教師"], key="new_acc_r")
-            if st.button("➕ 新增帳號"):
+            if st.button("➕ 新增帳號", type="primary"):
                 if not new_acc_u.strip() or not new_acc_p.strip():
-                    st.warning("請填寫帳號與密碼。")
+                    st.warning("⚠️ 請填寫「帳號」與「密碼」。")
                 else:
                     try:
                         ws_acc = get_gsheet_workbook().worksheet(ACCOUNT_SHEET_NAME)
                         ws_acc.append_row([
                             new_acc_u.strip(),
-                            hash_password(new_acc_p),
+                            new_acc_p.strip(),
                             new_acc_n.strip(),
                             new_acc_r,
                             now_tw.strftime("%Y/%m/%d %H:%M"),
                         ])
                         load_hr_accounts.clear()
-                        st.success(f"✅ 已新增帳號：{new_acc_u.strip()}（{new_acc_r}）")
+                        st.session_state.acc_alert = (
+                            "success",
+                            f"✅ 已成功建立帳號：{new_acc_u.strip()}｜密碼：{new_acc_p.strip()}｜角色：{new_acc_r}（已寫入『{ACCOUNT_SHEET_NAME}』工作表）",
+                        )
                         st.rerun()
                     except Exception as e:
-                        st.error(f"寫入『{ACCOUNT_SHEET_NAME}』失敗：{e}")
+                        st.session_state.acc_alert = (
+                            "error",
+                            f"❌ 寫入『{ACCOUNT_SHEET_NAME}』失敗：{e}",
+                        )
+                        st.rerun()
 
             try:
                 accs = load_hr_accounts()
                 if accs:
                     st.markdown("#### 現有帳號清單")
                     df_acc_show = pd.DataFrame(accs)
-                    show_cols = [c for c in ["帳號", "姓名", "角色", "建立時間"] if c in df_acc_show.columns]
+                    show_cols = [c for c in ["帳號", "密碼", "姓名", "角色", "建立時間"] if c in df_acc_show.columns]
                     st.dataframe(df_acc_show[show_cols], use_container_width=True)
 
                     del_list = [str(r.get("帳號", "")).strip() for r in accs if str(r.get("帳號", "")).strip()]
@@ -2253,14 +2274,26 @@ if st.session_state.get("auth_user") and st.session_state.get("auth_role") != "�
                             if st.button("🗑️ 刪除此帳號", use_container_width=True):
                                 ws_acc = get_gsheet_workbook().worksheet(ACCOUNT_SHEET_NAME)
                                 all_rows = ws_acc.get_all_values()
+                                deleted = False
                                 for r_i, row in enumerate(all_rows[1:], start=2):
                                     if row and row[0].strip() == del_target:
                                         ws_acc.delete_rows(r_i)
-                                        load_hr_accounts.clear()
-                                        st.success(f"已刪除帳號：{del_target}")
-                                        st.rerun()
-            except Exception:
-                pass
+                                        deleted = True
+                                        break
+                                load_hr_accounts.clear()
+                                if deleted:
+                                    st.session_state.acc_alert = (
+                                        "success",
+                                        f"🗑️ 已成功刪除帳號：{del_target}",
+                                    )
+                                else:
+                                    st.session_state.acc_alert = (
+                                        "warning",
+                                        f"⚠️ 找不到帳號：{del_target}",
+                                    )
+                                st.rerun()
+            except Exception as e:
+                st.warning(f"讀取『{ACCOUNT_SHEET_NAME}』失敗：{e}")
 
 # ---------- 頁面底部警語與創作者聯絡資訊 ----------
 st.markdown(
