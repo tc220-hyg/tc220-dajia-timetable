@@ -135,37 +135,42 @@ def apply_dialog_theme_force():
             color: #111827 !important;
             -webkit-text-fill-color: #111827 !important;
         }}
-        /* 彈窗內的課表狀態卡片（原課程、衝堂、可調課、週三禁調、已過期等）強制維持深色文字 */
+        /* 彈窗內的調課課表卡片（原課程、衝堂、可調課、週三禁調、已過期等）全部強制白底＋純黑字 */
         div[role="dialog"] .tt-card, div[role="dialog"] .tt-card *,
         div[data-testid="stDialog"] .tt-card, div[data-testid="stDialog"] .tt-card *,
         div[data-testid="stModal"] .tt-card, div[data-testid="stModal"] .tt-card *,
         dialog .tt-card, dialog .tt-card * {{
-            color: #111827 !important;
-            -webkit-text-fill-color: #111827 !important;
+            background-color: #ffffff !important;
+            color: #000000 !important;
+            -webkit-text-fill-color: #000000 !important;
         }}
         div[role="dialog"] .tt-green, div[role="dialog"] .tt-green *,
         div[data-testid="stDialog"] .tt-green, div[data-testid="stDialog"] .tt-green * {{
-            background-color: #dafbe1 !important; color: #116329 !important; -webkit-text-fill-color: #116329 !important;
+            background-color: #ffffff !important; color: #000000 !important; -webkit-text-fill-color: #000000 !important;
         }}
         div[role="dialog"] .tt-red, div[role="dialog"] .tt-red *,
         div[data-testid="stDialog"] .tt-red, div[data-testid="stDialog"] .tt-red * {{
-            background-color: #ffebe9 !important; color: #82071e !important; -webkit-text-fill-color: #82071e !important;
+            background-color: #ffffff !important; color: #000000 !important; -webkit-text-fill-color: #000000 !important;
         }}
         div[role="dialog"] .tt-blue, div[role="dialog"] .tt-blue *,
         div[data-testid="stDialog"] .tt-blue, div[data-testid="stDialog"] .tt-blue * {{
-            background-color: #ddf4ff !important; color: #0550ae !important; -webkit-text-fill-color: #0550ae !important;
+            background-color: #ffffff !important; color: #000000 !important; -webkit-text-fill-color: #000000 !important;
         }}
         div[role="dialog"] .tt-done, div[role="dialog"] .tt-done *,
         div[data-testid="stDialog"] .tt-done, div[data-testid="stDialog"] .tt-done * {{
-            background-color: #fbefff !important; color: #512a97 !important; -webkit-text-fill-color: #512a97 !important;
+            background-color: #ffffff !important; color: #000000 !important; -webkit-text-fill-color: #000000 !important;
         }}
         div[role="dialog"] .tt-warn, div[role="dialog"] .tt-warn *,
         div[data-testid="stDialog"] .tt-warn, div[data-testid="stDialog"] .tt-warn * {{
-            background-color: #fff8c5 !important; color: #7d4e00 !important; -webkit-text-fill-color: #7d4e00 !important;
+            background-color: #ffffff !important; color: #000000 !important; -webkit-text-fill-color: #000000 !important;
         }}
         div[role="dialog"] .tt-banned, div[role="dialog"] .tt-banned *,
         div[data-testid="stDialog"] .tt-banned, div[data-testid="stDialog"] .tt-banned * {{
-            background-color: #eaeef2 !important; color: #424a53 !important; -webkit-text-fill-color: #424a53 !important;
+            background-color: #ffffff !important; color: #000000 !important; -webkit-text-fill-color: #000000 !important;
+        }}
+        div[role="dialog"] .tt-empty, div[role="dialog"] .tt-empty *,
+        div[data-testid="stDialog"] .tt-empty, div[data-testid="stDialog"] .tt-empty * {{
+            background-color: #ffffff !important; color: #000000 !important; -webkit-text-fill-color: #000000 !important;
         }}
     """
     components.html(
@@ -271,14 +276,19 @@ def apply_dialog_theme_force():
             color: #111827 !important;
             -webkit-text-fill-color: #111827 !important;
         }}
-        /* 彈窗內的 6 種狀態色塊卡片固定高對比深色字 */
-        div[role="dialog"] .tt-green, div[role="dialog"] .tt-green * {{ background-color: #dafbe1 !important; color: #116329 !important; }}
-        div[role="dialog"] .tt-red, div[role="dialog"] .tt-red * {{ background-color: #ffebe9 !important; color: #82071e !important; }}
-        div[role="dialog"] .tt-blue, div[role="dialog"] .tt-blue * {{ background-color: #ddf4ff !important; color: #0550ae !important; }}
-        div[role="dialog"] .tt-done, div[role="dialog"] .tt-done * {{ background-color: #fbefff !important; color: #512a97 !important; }}
-        div[role="dialog"] .tt-warn, div[role="dialog"] .tt-warn * {{ background-color: #fff8c5 !important; color: #7d4e00 !important; }}
-        div[role="dialog"] .tt-banned, div[role="dialog"] .tt-banned * {{ background-color: #eaeef2 !important; color: #424a53 !important; }}
-        div[role="dialog"] .tt-empty, div[role="dialog"] .tt-empty * {{ background-color: {dsurf} !important; color: {'#e2e8f0' if is_d else '#475569'} !important; }}
+        /* 彈窗內的調課課表卡片全部強制白底＋純黑字 */
+        div[role="dialog"] .tt-card, div[role="dialog"] .tt-card *,
+        div[role="dialog"] .tt-green, div[role="dialog"] .tt-green *,
+        div[role="dialog"] .tt-red, div[role="dialog"] .tt-red *,
+        div[role="dialog"] .tt-blue, div[role="dialog"] .tt-blue *,
+        div[role="dialog"] .tt-done, div[role="dialog"] .tt-done *,
+        div[role="dialog"] .tt-warn, div[role="dialog"] .tt-warn *,
+        div[role="dialog"] .tt-banned, div[role="dialog"] .tt-banned *,
+        div[role="dialog"] .tt-empty, div[role="dialog"] .tt-empty * {{
+            background-color: #ffffff !important;
+            color: #000000 !important;
+            -webkit-text-fill-color: #000000 !important;
+        }}
         </style>
         """,
         unsafe_allow_html=True,
@@ -319,12 +329,18 @@ def apply_dialog_theme_force():
                 const dlgRoots = 'div[role="dialog"], div[data-testid="stDialog"], div[data-testid="stModal"], dialog';
                 doc.querySelectorAll(dlgRoots).forEach(root => {{
                     root.querySelectorAll('h1, h2, h3, h4, h5, h6, p, span, label, small, strong, b, div[data-testid="stCaptionContainer"] *, div[data-testid="stCheckbox"] label *, div[data-testid="stWidgetLabel"] *, div[data-testid="stMarkdownContainer"] *').forEach(el => {{
-                    if (el.closest('div[data-testid="stAlert"]') || el.closest('.tt-card')) {{
-                        return;
-                    }}
+                        if (el.closest('div[data-testid="stAlert"]') || el.closest('.tt-card')) {{
+                            return;
+                        }}
                         el.style.setProperty('color', DTXT, 'important');
                         el.style.setProperty('-webkit-text-fill-color', DTXT, 'important');
                     }});
+                }});
+                // 彈窗內的調課卡片（含課名、教師、不可調、已過當下時間、■原課程）一律強制白底黑字
+                doc.querySelectorAll('div[role="dialog"] .tt-card, div[role="dialog"] .tt-card *, div[data-testid="stDialog"] .tt-card, div[data-testid="stDialog"] .tt-card *').forEach(el => {{
+                    el.style.setProperty('background-color', '#ffffff', 'important');
+                    el.style.setProperty('color', '#000000', 'important');
+                    el.style.setProperty('-webkit-text-fill-color', '#000000', 'important');
                 }});
                 // 彈窗內的警告框 (st.error/warning/success/info) 強制深黑字
                 doc.querySelectorAll('div[role="dialog"] div[data-testid="stAlert"] *').forEach(el => {{
@@ -1467,12 +1483,18 @@ st.markdown(
         -webkit-text-fill-color: {text_main} !important;
         border-color: {border_col} !important;
     }}
-    div[role="dialog"] .tt-green, div[role="dialog"] .tt-green * {{ background-color: #dafbe1 !important; color: #116329 !important; }}
-    div[role="dialog"] .tt-red, div[role="dialog"] .tt-red * {{ background-color: #ffebe9 !important; color: #82071e !important; }}
-    div[role="dialog"] .tt-blue, div[role="dialog"] .tt-blue * {{ background-color: #ddf4ff !important; color: #0550ae !important; }}
-    div[role="dialog"] .tt-done, div[role="dialog"] .tt-done * {{ background-color: #fbefff !important; color: #512a97 !important; }}
-    div[role="dialog"] .tt-warn, div[role="dialog"] .tt-warn * {{ background-color: #fff8c5 !important; color: #7d4e00 !important; }}
-    div[role="dialog"] .tt-banned, div[role="dialog"] .tt-banned * {{ background-color: #eaeef2 !important; color: #424a53 !important; }}
+    div[role="dialog"] .tt-card, div[role="dialog"] .tt-card *,
+    div[role="dialog"] .tt-green, div[role="dialog"] .tt-green *,
+    div[role="dialog"] .tt-red, div[role="dialog"] .tt-red *,
+    div[role="dialog"] .tt-blue, div[role="dialog"] .tt-blue *,
+    div[role="dialog"] .tt-done, div[role="dialog"] .tt-done *,
+    div[role="dialog"] .tt-warn, div[role="dialog"] .tt-warn *,
+    div[role="dialog"] .tt-banned, div[role="dialog"] .tt-banned *,
+    div[role="dialog"] .tt-empty, div[role="dialog"] .tt-empty * {{
+        background-color: #ffffff !important;
+        color: #000000 !important;
+        -webkit-text-fill-color: #000000 !important;
+    }}
 
     /* ===== 3. 一般文字（主頁面 & 側邊欄） ===== */
     .stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp h5, .stApp h6,
@@ -2670,7 +2692,7 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
                 wed_banned = is_wed_afternoon_banned(d, p) or is_wed_afternoon_banned(orig_day, orig_period)
                 tgt_dup = is_tgt_in_cart(cell_tgt_date, d, p)
                 cell_past = is_lesson_in_past(cell_tgt_date, p)
-                past_badge_html = "<div class='tt-badge' style='color:#cf222e;'>⏰ 已過當下時間</div>" if cell_past else ""
+                past_badge_html = "<div class='tt-badge' style='color:#000000 !important;'>⏰ 已過當下時間</div>" if cell_past else ""
                 a_busy = len(find_teacher_lessons(df_all, teacher_a, d, p)) > 0
 
                 with row_cols[di + 1]:
@@ -2690,8 +2712,8 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
                                 )
                                 btn_lbl, key_pfx = "強行調課", "dlg_empty_ban"
                             else:
-                                p8_badge = "<div class='tt-badge' style='color:#9a6700;'>⚠️ 鐘點費不同</div>" if diff_p8 else ""
-                                dup_badge = "<div class='tt-badge' style='color:#cf222e;'>⚠️ 已選過此時間</div>" if tgt_dup else ""
+                                p8_badge = "<div class='tt-badge' style='color:#000000 !important;'>⚠️ 鐘點費不同</div>" if diff_p8 else ""
+                                dup_badge = "<div class='tt-badge' style='color:#000000 !important;'>⚠️ 已選過此時間</div>" if tgt_dup else ""
                                 st.markdown(
                                     f"<div class='tt-card tt-empty'><div class='tt-meta'>無排課</div>{p8_badge}{dup_badge}{past_badge_html}</div>",
                                     unsafe_allow_html=True,
