@@ -28,12 +28,19 @@ LOG_SHEET_NAME = "下載紀錄"
 CONFIG_SHEET_NAME = "系統設定"
 ACCOUNT_SHEET_NAME = "人事帳號"
 AUDIT_SHEET_NAME = "課表異動紀錄"
+TEACHER_SWAP_LOG_SHEET = "調代課紀錄"
+FEEDBACK_SHEET_NAME = "意見回饋"
 
 LOG_HEADERS = [
     "時間", "動作", "教師姓名", "假別", "節數",
     "起日", "迄日", "調代課明細", "來源IP", "裝置/瀏覽器資訊",
 ]
 ACCOUNT_HEADERS = ["帳號", "密碼", "姓名", "角色", "建立時間"]
+TEACHER_SWAP_HEADERS = [
+    "時間", "職編", "教師姓名", "動作", "假別", "節數",
+    "請假起日", "請假迄日", "調代課明細",
+]
+FEEDBACK_HEADERS = ["時間", "教師姓名/帳號", "問題分類", "意見內容", "來源IP"]
 # ====================================
 
 PERIODS = [
@@ -122,6 +129,16 @@ def get_gsheet_workbook():
     return client.open_by_key(SHEET_ID)
 
 
+def get_or_create_worksheet(sh, title: str, headers: list):
+    """取得指定工作表；若不存在則自動建立並補上標題列。"""
+    try:
+        return sh.worksheet(title)
+    except gspread.WorksheetNotFound:
+        ws = sh.add_worksheet(title=title, rows=200, cols=max(10, len(headers)))
+        ws.append_row(headers)
+        return ws
+
+
 def get_worksheet_by_gid(sh, gid: str):
     for ws in sh.worksheets():
         if str(ws.id) == str(gid):
@@ -144,6 +161,18 @@ def get_client_info():
         return "未知", "未知"
 
 
+def format_swap_summary(items: list) -> str:
+    return " ; ".join(
+        [
+            f"{it['orig_date'].month}/{it['orig_date'].day}({it['orig_day']}){it['orig_period']} "
+            f"{it['orig_class']}{it['orig_subject']} → "
+            f"{it['tgt_date'].month}/{it['tgt_date'].day}({it['tgt_day']}){it['tgt_period']}"
+            f"({it.get('tgt_teacher', '')})"
+            for it in items
+        ]
+    )
+
+
 def log_download_event(
     action: str,
     teacher_name: str,
@@ -152,21 +181,14 @@ def log_download_event(
     end_d: date,
     items: list,
 ):
-    """將下載/列印紀錄寫入 Google 試算表『下載紀錄』工作表。"""
+    """將下載/列印紀錄寫入『下載紀錄』，若已登入亦同步寫入老師個人『調代課紀錄』。"""
+    now_str = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M:%S")
+    ip, ua = get_client_info()
+    summary = format_swap_summary(items)
+
     try:
         sh = get_gsheet_workbook()
-        ws = sh.worksheet(LOG_SHEET_NAME)
-        now_str = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M:%S")
-        ip, ua = get_client_info()
-        summary = " ; ".join(
-            [
-                f"{it['orig_date'].month}/{it['orig_date'].day}({it['orig_day']}){it['orig_period']} "
-                f"{it['orig_class']}{it['orig_subject']} → "
-                f"{it['tgt_date'].month}/{it['tgt_date'].day}({it['tgt_day']}){it['tgt_period']}"
-                f"({it.get('tgt_teacher', '')})"
-                for it in items
-            ]
-        )
+        ws = get_or_create_worksheet(sh, LOG_SHEET_NAME, LOG_HEADERS)
         ws.append_row(
             [
                 now_str,
@@ -182,8 +204,125 @@ def log_download_event(
             ]
         )
         load_download_logs.clear()
+
+        auth_u = st.session_state.get("auth_user", "").strip()
+        if auth_u:
+            ws_t = get_or_create_worksheet(sh, TEACHER_SWAP_LOG_SHEET, TEACHER_SWAP_HEADERS)
+            ws_t.append_row(
+                [
+                    now_str,
+                    auth_u,
+                    teacher_name,
+                    action,
+                    leave_type,
+                    len(items),
+                    start_d.strftime("%Y/%m/%d"),
+                    end_d.strftime("%Y/%m/%d"),
+                    summary,
+                ]
+            )
+            load_teacher_swap_logs.clear()
     except Exception:
         pass
+
+
+def save_teacher_swap_record(
+    user_code: str,
+    teacher_name: str,
+    leave_type: str,
+    start_d: date,
+    end_d: date,
+    items: list,
+):
+    """手動將老師目前的調代課清單儲存到個人紀錄工作表。"""
+    sh = get_gsheet_workbook()
+    ws_t = get_or_create_worksheet(sh, TEACHER_SWAP_LOG_SHEET, TEACHER_SWAP_HEADERS)
+    now_str = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M:%S")
+    summary = format_swap_summary(items)
+    ws_t.append_row(
+        [
+            now_str,
+            user_code.strip(),
+            teacher_name.strip(),
+            "手動儲存調課紀錄",
+            leave_type,
+            len(items),
+            start_d.strftime("%Y/%m/%d"),
+            end_d.strftime("%Y/%m/%d"),
+            summary,
+        ]
+    )
+    load_teacher_swap_logs.clear()
+
+
+@st.cache_data(ttl=15)
+def load_teacher_swap_logs():
+    """讀取『調代課紀錄』工作表。"""
+    sh = get_gsheet_workbook()
+    try:
+        ws = sh.worksheet(TEACHER_SWAP_LOG_SHEET)
+    except gspread.WorksheetNotFound:
+        return []
+    all_rows = ws.get_all_values()
+    if not all_rows:
+        return []
+    first_row = [c.strip() for c in all_rows[0]]
+    if "職編" in first_row and "調代課明細" in first_row:
+        headers = first_row
+        data_rows = all_rows[1:]
+    else:
+        headers = TEACHER_SWAP_HEADERS
+        data_rows = all_rows
+    records = []
+    for r in data_rows:
+        if not any(cell.strip() for cell in r):
+            continue
+        padded = r + [""] * max(0, len(headers) - len(r))
+        records.append({headers[i]: padded[i].strip() for i in range(len(headers))})
+    return records
+
+
+def submit_feedback(user_label: str, category: str, message: str):
+    """將老師的意見回饋寫入 Google 試算表『意見回饋』工作表。"""
+    sh = get_gsheet_workbook()
+    ws_fb = get_or_create_worksheet(sh, FEEDBACK_SHEET_NAME, FEEDBACK_HEADERS)
+    now_str = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M:%S")
+    ip, _ = get_client_info()
+    ws_fb.append_row([
+        now_str,
+        user_label.strip() or "匿名教師",
+        category,
+        message.strip(),
+        ip,
+    ])
+    load_feedbacks.clear()
+
+
+@st.cache_data(ttl=15)
+def load_feedbacks():
+    """讀取『意見回饋』工作表。"""
+    sh = get_gsheet_workbook()
+    try:
+        ws = sh.worksheet(FEEDBACK_SHEET_NAME)
+    except gspread.WorksheetNotFound:
+        return []
+    all_rows = ws.get_all_values()
+    if not all_rows:
+        return []
+    first_row = [c.strip() for c in all_rows[0]]
+    if "意見內容" in first_row:
+        headers = first_row
+        data_rows = all_rows[1:]
+    else:
+        headers = FEEDBACK_HEADERS
+        data_rows = all_rows
+    records = []
+    for r in data_rows:
+        if not any(cell.strip() for cell in r):
+            continue
+        padded = r + [""] * max(0, len(headers) - len(r))
+        records.append({headers[i]: padded[i].strip() for i in range(len(headers))})
+    return records
 
 
 @st.cache_data(ttl=15)
@@ -257,20 +396,33 @@ def load_hr_accounts():
 def upsert_user_password(
     user_code: str, new_raw_pwd: str, user_name: str = "", default_role: str = "教師"
 ):
-    """新增或更新使用者密碼（直接儲存明碼，方便試算表檢視與管理）。"""
+    """新增或更新使用者密碼（直接儲存明碼，自動相容有無標題列）。"""
     sh = get_gsheet_workbook()
-    ws_acc = sh.worksheet(ACCOUNT_SHEET_NAME)
+    ws_acc = get_or_create_worksheet(sh, ACCOUNT_SHEET_NAME, ACCOUNT_HEADERS)
     all_rows = ws_acc.get_all_values()
-    plain_pwd = new_raw_pwd.strip()
+    target_u = user_code.strip()
+    plain_pwd = new_raw_pwd.replace("\u3000", "").strip()
+    if not plain_pwd:
+        raise ValueError("新密碼不可為空")
     now_str = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M")
 
-    for r_i, row in enumerate(all_rows[1:], start=2):
-        if row and row[0].strip() == user_code.strip():
-            ws_acc.update_cell(r_i, 2, plain_pwd)
+    # 判斷第一列是否為標題列
+    start_row_idx = 0
+    if all_rows and "帳號" in [c.strip() for c in all_rows[0]]:
+        start_row_idx = 1
+
+    for i in range(start_row_idx, len(all_rows)):
+        row = all_rows[i]
+        if row and row[0].strip().lower() == target_u.lower():
+            ws_acc.update_cell(i + 1, 2, plain_pwd)
+            if user_name.strip() and (len(row) < 3 or not row[2].strip()):
+                ws_acc.update_cell(i + 1, 3, user_name.strip())
             load_hr_accounts.clear()
-            return
-    ws_acc.append_row([user_code.strip(), plain_pwd, user_name.strip(), default_role, now_str])
+            return "updated"
+
+    ws_acc.append_row([target_u, plain_pwd, user_name.strip(), default_role, now_str])
     load_hr_accounts.clear()
+    return "inserted"
 
 
 @st.cache_data(ttl=15)
@@ -391,7 +543,7 @@ def load_timetable_from_gsheet(sheet_id: str, gid: str):
     return df
 
 
-# ---------- 先讀取課表資料（側邊欄登入驗證職編時需要用到） ----------
+# ---------- 先讀取課表資料 ----------
 try:
     df_total = load_timetable_from_gsheet(SHEET_ID, SHEET_GID)
 except Exception as e:
@@ -405,6 +557,18 @@ if "教師姓名" not in df_total.columns:
     st.stop()
 
 sys_flags = load_system_flags()
+
+# ---------- 初始化 Session State ----------
+for k, v in {
+    "swap_cart": [],
+    "swap_alert": None,
+    "acc_alert": None,
+    "pwd_alert": None,
+    "selected_orig_lbl": "請選擇",
+    "last_teacher_a": "請選擇",
+}.items():
+    if k not in st.session_state:
+        st.session_state[k] = v
 
 # ---------- 側邊欄：字體自訂 + 登入（老師職編／管理後台） ----------
 with st.sidebar:
@@ -422,7 +586,15 @@ with st.sidebar:
     )
 
     st.divider()
-    with st.expander("🔐 登入（老師職編／管理後台）"):
+    with st.expander("🔐 登入（老師職編／管理後台）", expanded=True):
+        if st.session_state.pwd_alert:
+            lv, msg = st.session_state.pwd_alert
+            if lv == "success":
+                st.success(msg)
+            else:
+                st.error(msg)
+            st.session_state.pwd_alert = None
+
         if not st.session_state.get("auth_user"):
             in_user = st.text_input("帳號（老師請輸入職編／教師代碼）", key="login_user")
             in_pwd = st.text_input("密碼（預設與職編相同）", type="password", key="login_pwd")
@@ -445,7 +617,7 @@ with st.sidebar:
                         accs = load_hr_accounts()
                         in_hash = hash_password(p)
                         for r in accs:
-                            if str(r.get("帳號", "")).strip() == u:
+                            if str(r.get("帳號", "")).strip().lower() == u.lower():
                                 user_exists_in_sheet = True
                                 stored_p = str(r.get("密碼", "")).strip()
                                 if stored_p in (p, in_hash):
@@ -458,24 +630,34 @@ with st.sidebar:
                     elif matched:
                         st.session_state.auth_user = u
                         acc_name = str(matched[0].get("姓名", "")).strip()
-                        # 如果試算表沒填姓名，但主課表有這個教師代碼，就自動補上老師姓名
                         if not acc_name and "教師代碼" in df_total.columns:
-                            t_sub = df_total[df_total["教師代碼"].str.strip() == u]
+                            t_sub = df_total[df_total["教師代碼"].str.strip().str.lower() == u.lower()]
                             if len(t_sub) > 0:
                                 acc_name = str(t_sub.iloc[0]["教師姓名"]).strip()
                         st.session_state.auth_name = acc_name
                         st.session_state.auth_role = str(
                             matched[0].get("角色", "人事")
                         ).strip() or "人事"
+                        # 登入成功時，若為教師則預設帶入課表下拉選單
+                        if acc_name:
+                            st.session_state["swap_dept_a"] = "全部科別"
+                            st.session_state["swap_teacher_a"] = acc_name
+                            st.session_state["q_dept"] = "全部科別"
+                            st.session_state["q_teacher"] = acc_name
                         st.rerun()
                     elif user_exists_in_sheet:
                         st.error(f"找到帳號「{u}」，但密碼不符，請確認密碼。")
                     elif "教師代碼" in df_total.columns:
-                        t_match = df_total[df_total["教師代碼"].str.strip() == u]
+                        t_match = df_total[df_total["教師代碼"].str.strip().str.lower() == u.lower()]
                         if len(t_match) > 0 and p == u:
+                            t_name = str(t_match.iloc[0]["教師姓名"]).strip()
                             st.session_state.auth_user = u
-                            st.session_state.auth_name = str(t_match.iloc[0]["教師姓名"]).strip()
+                            st.session_state.auth_name = t_name
                             st.session_state.auth_role = "教師"
+                            st.session_state["swap_dept_a"] = "全部科別"
+                            st.session_state["swap_teacher_a"] = t_name
+                            st.session_state["q_dept"] = "全部科別"
+                            st.session_state["q_teacher"] = t_name
                             st.rerun()
                         elif len(t_match) > 0:
                             st.error("教師密碼錯誤（預設密碼與職編相同）。")
@@ -494,7 +676,7 @@ with st.sidebar:
                         st.warning("請填寫職編與姓名。")
                     elif "教師代碼" in df_total.columns:
                         check = df_total[
-                            (df_total["教師代碼"].str.strip() == c_val)
+                            (df_total["教師代碼"].str.strip().str.lower() == c_val.lower())
                             & (df_total["教師姓名"].str.strip() == n_val)
                         ]
                         if len(check) > 0:
@@ -516,31 +698,39 @@ with st.sidebar:
             else:
                 st.success(f"已登入：**{disp_user}**（{disp_role}）")
 
-            with st.popover("🔑 修改密碼"):
+            with st.expander("🔑 修改密碼"):
                 ch_p1 = st.text_input("新密碼", type="password", key="ch_p1")
                 ch_p2 = st.text_input("再次輸入新密碼", type="password", key="ch_p2")
-                if st.button("儲存新密碼", use_container_width=True):
+                if st.button("儲存新密碼", key="save_new_pwd_btn", use_container_width=True):
                     clean_p1 = ch_p1.replace("\u3000", "").strip()
                     clean_p2 = ch_p2.replace("\u3000", "").strip()
                     if not clean_p1 or not clean_p2:
                         st.error("⚠️ 新密碼與確認密碼皆不可為空（也不能只輸入空白）。")
                     elif clean_p1 != clean_p2:
-                        st.error("兩次輸入的密碼不一致。")
+                        st.error("⚠️ 兩次輸入的密碼不一致。")
                     else:
                         try:
                             upsert_user_password(
-                                st.session_state.auth_user,
+                                disp_user,
                                 clean_p1,
                                 user_name=disp_name,
                                 default_role=disp_role,
                             )
-                            st.success("✅ 密碼已更新！（試算表已同步為新密碼）")
+                            st.session_state.pwd_alert = (
+                                "success",
+                                f"✅ 密碼已成功儲存！（帳號：{disp_user} 已同步至試算表）",
+                            )
+                            st.rerun()
                         except Exception as e:
-                            st.error(f"更新失敗：{e}")
+                            st.session_state.pwd_alert = (
+                                "error",
+                                f"❌ 密碼儲存失敗：{e}",
+                            )
+                            st.rerun()
+
             if st.button("登出", use_container_width=True):
-                st.session_state.pop("auth_user", None)
-                st.session_state.pop("auth_name", None)
-                st.session_state.pop("auth_role", None)
+                for k in ("auth_user", "auth_name", "auth_role", "swap_teacher_a", "q_teacher"):
+                    st.session_state.pop(k, None)
                 st.rerun()
 
 FONT_CSS_MAP = {
@@ -1408,18 +1598,6 @@ def build_printable_html(
     """
 
 
-# ---------- 初始化 Session State ----------
-if "swap_cart" not in st.session_state:
-    st.session_state.swap_cart = []
-if "swap_alert" not in st.session_state:
-    st.session_state.swap_alert = None
-if "acc_alert" not in st.session_state:
-    st.session_state.acc_alert = None
-if "selected_orig_lbl" not in st.session_state:
-    st.session_state.selected_orig_lbl = "請選擇"
-if "last_teacher_a" not in st.session_state:
-    st.session_state.last_teacher_a = "請選擇"
-
 # ---------- 置頂標題橫幅與電子鐘 ----------
 now_tw = datetime.now(TW_TZ)
 st.markdown(
@@ -1813,7 +1991,9 @@ with tab_swap:
             dept_a = st.selectbox("科別篩選", dept_list, index=0, key="swap_dept_a")
         teachers_a = get_teachers_by_dept(df_total, dept_a)
         with c_top2:
-            teacher_a = st.selectbox("請假教師（原教師）", teachers_a, index=0, key="swap_teacher_a")
+            if "swap_teacher_a" in st.session_state and st.session_state["swap_teacher_a"] not in teachers_a:
+                st.session_state["swap_teacher_a"] = "請選擇"
+            teacher_a = st.selectbox("請假教師（原教師）", teachers_a, key="swap_teacher_a")
         with c_top3:
             orig_date = st.date_input("原課程所在週日期", value=now_tw.date(), key="swap_orig_date")
         with c_top4:
@@ -2020,7 +2200,7 @@ with tab_swap:
             docx_bytes = docx_buf.getvalue()
             docx_filename = f"{form_teacher or '教師'}_教師調代課單_{now_tw.strftime('%Y%m%d')}.docx"
 
-            bc1, bc2, bc3 = st.columns([2, 2, 1])
+            bc1, bc2, bc3, bc4 = st.columns([2, 2, 1.4, 0.8])
             with bc1:
                 print_html = build_printable_html(
                     form_teacher or "請假教師",
@@ -2050,6 +2230,23 @@ with tab_swap:
                     ),
                 )
             with bc3:
+                if st.session_state.get("auth_user"):
+                    if st.button("💾 儲存到我的紀錄", use_container_width=True):
+                        try:
+                            save_teacher_swap_record(
+                                st.session_state.auth_user,
+                                form_teacher or st.session_state.get("auth_name", ""),
+                                leave_type,
+                                leave_start,
+                                leave_end,
+                                st.session_state.swap_cart,
+                            )
+                            st.success("✅ 已儲存到您的個人調代課紀錄！")
+                        except Exception as e:
+                            st.error(f"儲存失敗：{e}")
+                else:
+                    st.caption("登入後可儲存紀錄")
+            with bc4:
                 if st.button("🧹 清空", use_container_width=True):
                     st.session_state.swap_cart = []
                     st.rerun()
@@ -2067,7 +2264,9 @@ with tab_teacher:
             q_dept = st.selectbox("篩選科別", dept_list, index=0, key="q_dept")
         q_teachers = get_teachers_by_dept(df_total, q_dept)
         with tc2:
-            q_teacher = st.selectbox("選擇教師", q_teachers, index=0, key="q_teacher")
+            if "q_teacher" in st.session_state and st.session_state["q_teacher"] not in q_teachers:
+                st.session_state["q_teacher"] = "請選擇"
+            q_teacher = st.selectbox("選擇教師", q_teachers, key="q_teacher")
 
         if q_teacher == "請選擇":
             st.info("👆 請先選擇教師。")
@@ -2096,6 +2295,28 @@ with tab_class:
             unsafe_allow_html=True,
         )
 
+# ==================== 個人調代課紀錄（所有已登入帳號皆可檢視自己的紀錄） ====================
+if st.session_state.get("auth_user"):
+    st.divider()
+    me_code = st.session_state.get("auth_user", "").strip()
+    me_name = st.session_state.get("auth_name", "").strip() or me_code
+    with st.expander(f"🗂️ 我的調代課紀錄（{me_name}｜{me_code}）", expanded=True):
+        try:
+            my_logs = load_teacher_swap_logs()
+            if not my_logs:
+                st.info("目前尚無任何個人調代課紀錄。下載 Word 單或點擊「💾 儲存到我的紀錄」後會自動保留在此！")
+            else:
+                df_my = pd.DataFrame(my_logs)
+                if "職編" in df_my.columns:
+                    df_my = df_my[df_my["職編"].astype(str).str.strip().str.lower() == me_code.lower()]
+                if len(df_my) == 0:
+                    st.info("目前尚無您的調代課紀錄。")
+                else:
+                    df_my = df_my.iloc[::-1].reset_index(drop=True)
+                    st.dataframe(df_my, use_container_width=True)
+        except Exception as e:
+            st.warning(f"讀取『{TEACHER_SWAP_LOG_SHEET}』失敗：{e}")
+
 # ==================== 管理後台區塊（依角色分流） ====================
 if st.session_state.get("auth_user") and st.session_state.get("auth_role") != "教師":
     st.divider()
@@ -2110,6 +2331,7 @@ if st.session_state.get("auth_user") and st.session_state.get("auth_role") != "�
             "📝 課表異動紀錄",
             "⚙️ 系統功能開關",
             "👥 帳號管理",
+            "💬 意見回饋",
         ]
     elif role == "課務編輯":
         tab_names = [
@@ -2255,7 +2477,6 @@ if st.session_state.get("auth_user") and st.session_state.get("auth_role") != "�
     # --- 5. 帳號管理（僅最高管理員） ---
     if "👥 帳號管理" in tab_map:
         with tab_map["👥 帳號管理"]:
-            # 顯示上一動（新增／刪除）保留下來的通知訊息
             if st.session_state.acc_alert:
                 lv, msg = st.session_state.acc_alert
                 if lv == "success":
@@ -2281,7 +2502,7 @@ if st.session_state.get("auth_user") and st.session_state.get("auth_role") != "�
                     st.warning("⚠️ 請填寫「帳號」與「密碼」。")
                 else:
                     try:
-                        ws_acc = get_gsheet_workbook().worksheet(ACCOUNT_SHEET_NAME)
+                        ws_acc = get_or_create_worksheet(get_gsheet_workbook(), ACCOUNT_SHEET_NAME, ACCOUNT_HEADERS)
                         ws_acc.append_row([
                             new_acc_u.strip(),
                             new_acc_p.strip(),
@@ -2340,6 +2561,63 @@ if st.session_state.get("auth_user") and st.session_state.get("auth_role") != "�
                                 st.rerun()
             except Exception as e:
                 st.warning(f"讀取『{ACCOUNT_SHEET_NAME}』失敗：{e}")
+
+    # --- 6. 意見回饋（僅最高管理員） ---
+    if "💬 意見回饋" in tab_map:
+        with tab_map["💬 意見回饋"]:
+            try:
+                fbs = load_feedbacks()
+                if not fbs:
+                    st.info("目前尚無任何意見回饋。")
+                else:
+                    df_fb = pd.DataFrame(fbs).iloc[::-1].reset_index(drop=True)
+                    st.dataframe(df_fb, use_container_width=True)
+                    csv_fb = df_fb.to_csv(index=False).encode("utf-8-sig")
+                    st.download_button(
+                        "📊 匯出意見回饋 CSV",
+                        data=csv_fb,
+                        file_name=f"系統意見回饋_{now_tw.strftime('%Y%m%d')}.csv",
+                        mime="text/csv",
+                    )
+            except Exception as e:
+                st.warning(f"讀取『{FEEDBACK_SHEET_NAME}』失敗：{e}")
+
+# ---------- 意見回饋／問題回報區 ----------
+st.divider()
+with st.expander("💬 意見回饋／使用遇到問題？點此留言給我"):
+    default_fb_name = ""
+    if st.session_state.get("auth_user"):
+        _n = st.session_state.get("auth_name", "").strip()
+        _u = st.session_state.get("auth_user", "").strip()
+        default_fb_name = f"{_n} ({_u})" if _n else _u
+
+    with st.form("feedback_form", clear_on_submit=True):
+        fc1, fc2 = st.columns([1.2, 1.2])
+        with fc1:
+            fb_user = st.text_input(
+                "姓名／職編（選填，不填則為匿名）",
+                value=default_fb_name,
+            )
+        with fc2:
+            fb_cat = st.selectbox(
+                "問題分類",
+                ["操作問題", "課表資料有誤", "調代課功能問題", "帳號／密碼問題", "功能建議", "其他"],
+            )
+        fb_msg = st.text_area(
+            "請描述您遇到的困難或建議",
+            placeholder="例如：某班級星期二的課表老師名稱不對、下載 Word 時出現問題...",
+            height=110,
+        )
+        fb_submit = st.form_submit_button("📤 送出意見", type="primary")
+        if fb_submit:
+            if not fb_msg.strip():
+                st.warning("⚠️ 請先輸入您的意見或問題描述再送出。")
+            else:
+                try:
+                    submit_feedback(fb_user, fb_cat, fb_msg)
+                    st.success("✅ 感謝您的回饋！留言已送出，我會盡快查看並處理。")
+                except Exception as e:
+                    st.error(f"❌ 送出失敗：{e}")
 
 # ---------- 頁面底部警語與創作者聯絡資訊 ----------
 st.markdown(
