@@ -135,6 +135,38 @@ def apply_dialog_theme_force():
             color: #111827 !important;
             -webkit-text-fill-color: #111827 !important;
         }}
+        /* 彈窗內的課表狀態卡片（原課程、衝堂、可調課、週三禁調、已過期等）強制維持深色文字 */
+        div[role="dialog"] .tt-card, div[role="dialog"] .tt-card *,
+        div[data-testid="stDialog"] .tt-card, div[data-testid="stDialog"] .tt-card *,
+        div[data-testid="stModal"] .tt-card, div[data-testid="stModal"] .tt-card *,
+        dialog .tt-card, dialog .tt-card * {{
+            color: #111827 !important;
+            -webkit-text-fill-color: #111827 !important;
+        }}
+        div[role="dialog"] .tt-green, div[role="dialog"] .tt-green *,
+        div[data-testid="stDialog"] .tt-green, div[data-testid="stDialog"] .tt-green * {{
+            background-color: #dafbe1 !important; color: #116329 !important; -webkit-text-fill-color: #116329 !important;
+        }}
+        div[role="dialog"] .tt-red, div[role="dialog"] .tt-red *,
+        div[data-testid="stDialog"] .tt-red, div[data-testid="stDialog"] .tt-red * {{
+            background-color: #ffebe9 !important; color: #82071e !important; -webkit-text-fill-color: #82071e !important;
+        }}
+        div[role="dialog"] .tt-blue, div[role="dialog"] .tt-blue *,
+        div[data-testid="stDialog"] .tt-blue, div[data-testid="stDialog"] .tt-blue * {{
+            background-color: #ddf4ff !important; color: #0550ae !important; -webkit-text-fill-color: #0550ae !important;
+        }}
+        div[role="dialog"] .tt-done, div[role="dialog"] .tt-done *,
+        div[data-testid="stDialog"] .tt-done, div[data-testid="stDialog"] .tt-done * {{
+            background-color: #fbefff !important; color: #512a97 !important; -webkit-text-fill-color: #512a97 !important;
+        }}
+        div[role="dialog"] .tt-warn, div[role="dialog"] .tt-warn *,
+        div[data-testid="stDialog"] .tt-warn, div[data-testid="stDialog"] .tt-warn * {{
+            background-color: #fff8c5 !important; color: #7d4e00 !important; -webkit-text-fill-color: #7d4e00 !important;
+        }}
+        div[role="dialog"] .tt-banned, div[role="dialog"] .tt-banned *,
+        div[data-testid="stDialog"] .tt-banned, div[data-testid="stDialog"] .tt-banned * {{
+            background-color: #eaeef2 !important; color: #424a53 !important; -webkit-text-fill-color: #424a53 !important;
+        }}
     """
     components.html(
         f"""
@@ -287,7 +319,7 @@ def apply_dialog_theme_force():
                 const dlgRoots = 'div[role="dialog"], div[data-testid="stDialog"], div[data-testid="stModal"], dialog';
                 doc.querySelectorAll(dlgRoots).forEach(root => {{
                     root.querySelectorAll('h1, h2, h3, h4, h5, h6, p, span, label, small, strong, b, div[data-testid="stCaptionContainer"] *, div[data-testid="stCheckbox"] label *, div[data-testid="stWidgetLabel"] *, div[data-testid="stMarkdownContainer"] *').forEach(el => {{
-                    if (el.closest('div[data-testid="stAlert"]') || el.closest('.tt-green') || el.closest('.tt-red') || el.closest('.tt-blue') || el.closest('.tt-done') || el.closest('.tt-warn') || el.closest('.tt-banned')) {{
+                    if (el.closest('div[data-testid="stAlert"]') || el.closest('.tt-card')) {{
                         return;
                     }}
                         el.style.setProperty('color', DTXT, 'important');
