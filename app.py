@@ -108,8 +108,12 @@ def apply_dialog_theme_force():
         div[role="dialog"] p, div[role="dialog"] label,
         div[role="dialog"] small, div[role="dialog"] strong, div[role="dialog"] b,
         div[role="dialog"] div[data-testid="stWidgetLabel"] *,
+        div[role="dialog"] div[data-testid="stCaptionContainer"],
         div[role="dialog"] div[data-testid="stCaptionContainer"] *,
-        div[role="dialog"] div[data-testid="stCheckbox"] label * {{
+        div[role="dialog"] div[data-testid="stCheckbox"] label *,
+        div[role="dialog"] div[data-testid="stMarkdownContainer"] p,
+        div[role="dialog"] div[data-testid="stMarkdownContainer"] span,
+        div[role="dialog"] div[data-testid="stMarkdownContainer"] div {{
             color: {dtxt} !important;
             -webkit-text-fill-color: {dtxt} !important;
         }}
@@ -2481,11 +2485,12 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
             f"⛔ 注意：原課程（星期三 {orig_period}）屬於**禮拜三下午第 6、7 節禁調時段**，如仍需調整請使用下方「強行調課」按鈕。"
         )
 
-    _dlg_txt_c = "#ffffff" if "深色" in st.session_state.get("theme_mode", "淺色") else "#111827"
+    _dlg_txt_c = "#f8fafc" if "深色" in st.session_state.get("theme_mode", "淺色") else "#111827"
     st.markdown(
-        f"<div style='color:{_dlg_txt_c} !important; font-size:1.15em; font-weight:700; margin-bottom:8px;'>"
-        f"班級：<b>{html.escape(orig_class)}</b>　｜　原課程：<b>{actual_orig_date.month}/{actual_orig_date.day} (星期{html.escape(orig_day)}) {html.escape(orig_period)} {html.escape(orig_subject)}</b>"
-        + (f"　｜　科別：<b>{html.escape(orig_dept)}</b>" if orig_dept else "")
+        f"<div style='color:{_dlg_txt_c} !important; -webkit-text-fill-color:{_dlg_txt_c} !important; font-size:1.15em; font-weight:700; margin-bottom:8px;'>"
+        f"班級：<b style='color:{_dlg_txt_c} !important; -webkit-text-fill-color:{_dlg_txt_c} !important;'>{html.escape(orig_class)}</b>　｜　"
+        f"原課程：<b style='color:{_dlg_txt_c} !important; -webkit-text-fill-color:{_dlg_txt_c} !important;'>{actual_orig_date.month}/{actual_orig_date.day} (星期{html.escape(orig_day)}) {html.escape(orig_period)} {html.escape(orig_subject)}</b>"
+        + (f"　｜　科別：<b style='color:{_dlg_txt_c} !important; -webkit-text-fill-color:{_dlg_txt_c} !important;'>{html.escape(orig_dept)}</b>" if orig_dept else "")
         + "</div>",
         unsafe_allow_html=True,
     )
@@ -2530,18 +2535,27 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
                 key=f"dlg_week_{orig_class}_{orig_day}_{orig_period}",
             )
         with dc2:
-            st.caption(
+            st.markdown(
+                f"<div style='color:{_dlg_txt_c} !important; -webkit-text-fill-color:{_dlg_txt_c} !important; font-size:0.88em; line-height:1.5; padding-top:6px;'>"
                 "🔵 原課程　🟢 可調課　🟡 第八節鐘點費不同　🚫 本人已有課（禁止調）　🔴 對方衝堂（可強行）　⬜ 無排課（可強行）　⛔ 週三 6、7 節禁調　⏰ 早於當下時間"
+                "</div>",
+                unsafe_allow_html=True,
             )
 
         df_cls = df_all[df_all["班級名稱"] == orig_class]
 
         hdr_cols = st.columns([0.85] + [2] * 5)
-        hdr_cols[0].markdown("**節次**")
+        hdr_cols[0].markdown(
+            f"<div style='text-align:center;font-weight:700;color:{_dlg_txt_c} !important;-webkit-text-fill-color:{_dlg_txt_c} !important;'>節次</div>",
+            unsafe_allow_html=True,
+        )
         for di, d in enumerate(DAYS):
             d_date = calc_date_in_week(dlg_tgt_week, d)
             hdr_cols[di + 1].markdown(
-                f"<div style='text-align:center;font-weight:700;'>星期{d}<br><span style='font-weight:400;opacity:0.85;'>({d_date.month}/{d_date.day})</span></div>",
+                f"<div style='text-align:center;font-weight:700;color:{_dlg_txt_c} !important;-webkit-text-fill-color:{_dlg_txt_c} !important;'>"
+                f"星期{d}<br>"
+                f"<span style='font-weight:400;opacity:0.9;color:{_dlg_txt_c} !important;-webkit-text-fill-color:{_dlg_txt_c} !important;'>({d_date.month}/{d_date.day})</span>"
+                f"</div>",
                 unsafe_allow_html=True,
             )
 
