@@ -39,7 +39,7 @@ LOG_HEADERS = [
 ACCOUNT_HEADERS = ["帳號", "密碼", "姓名", "角色", "建立時間"]
 TEACHER_SWAP_HEADERS = [
     "時間", "職編", "教師姓名", "動作", "假別", "節數",
-    "請假起日", "請假迄日", "調代課明細",
+    "請假起日", "請假迄日", "調代課明細", "來源IP", "裝置摘要", "完整裝置資訊",
 ]
 FEEDBACK_HEADERS = ["時間", "教師姓名/帳號", "問題分類", "意見內容", "來源IP"]
 NOTIFY_HEADERS = [
@@ -174,7 +174,7 @@ def find_teacher_code_by_name(df_all: pd.DataFrame, teacher_name: str) -> str:
 
 
 def send_swap_notifications(sh, applicant_name: str, items: list, df_all: pd.DataFrame):
-    """將調課明細傳送通知給被調課的老師。"""
+    """將調課明細傳送通知給被調課的老師，並一併通知所有『課務編輯』帳號。"""
     now_str = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M:%S")
     rows_to_add = []
     for it in items:
@@ -195,6 +195,23 @@ def send_swap_notifications(sh, applicant_name: str, items: list, df_all: pd.Dat
             now_str, tgt_code, tgt_t, applicant_name,
             orig_desc, tgt_desc, swap_kind, "已通知",
         ])
+
+    # 一併傳送通知給所有「課務編輯」帳號
+    try:
+        accs = load_hr_accounts()
+        cur_summary = format_swap_summary(items)
+        for acc in accs:
+            if str(acc.get("角色", "")).strip() == "課務編輯":
+                ed_code = str(acc.get("帳號", "")).strip()
+                ed_name = str(acc.get("姓名", "")).strip() or "課務編輯"
+                rows_to_add.append([
+                    now_str, ed_code, ed_name, applicant_name,
+                    f"共 {len(items)} 節調代課單", cur_summary[:120],
+                    "課務編輯備查", "已通知",
+                ])
+    except Exception:
+        pass
+
     if rows_to_add:
         ws_n = get_or_create_worksheet(sh, NOTIFY_SHEET_NAME, NOTIFY_HEADERS)
         ws_n.append_rows(rows_to_add)
@@ -227,6 +244,50 @@ def load_swap_notifications():
     return records
 
 
+def update_notification_status(notify_time: str, tgt_code: str, orig_desc: str, new_status: str):
+    """更新『調課通知』中的單筆狀態（例如：已確認）。"""
+    sh = get_gsheet_workbook()
+    ws = sh.worksheet(NOTIFY_SHEET_NAME)
+    all_rows = ws.get_all_values()
+    if not all_rows:
+        return False
+    start_idx = 1 if "被通知教師職編" in [c.strip() for c in all_rows[0]] else 0
+    for i in range(start_idx, len(all_rows)):
+        r = all_rows[i]
+        if (
+            len(r) >= 5
+            and r[0].strip() == notify_time
+            and r[1].strip().lower() == tgt_code.lower()
+            and r[4].strip() == orig_desc
+        ):
+            ws.update_cell(i + 1, 8, new_status)
+            load_swap_notifications.clear()
+            return True
+    return False
+
+
+def delete_swap_notification(notify_time: str, tgt_code: str, orig_desc: str):
+    """僅從『調課通知』刪除該筆通知，絕不影響『調代課紀錄』與『下載紀錄』。"""
+    sh = get_gsheet_workbook()
+    ws = sh.worksheet(NOTIFY_SHEET_NAME)
+    all_rows = ws.get_all_values()
+    if not all_rows:
+        return False
+    start_idx = 1 if "被通知教師職編" in [c.strip() for c in all_rows[0]] else 0
+    for i in range(start_idx, len(all_rows)):
+        r = all_rows[i]
+        if (
+            len(r) >= 5
+            and r[0].strip() == notify_time
+            and r[1].strip().lower() == tgt_code.lower()
+            and r[4].strip() == orig_desc
+        ):
+            ws.delete_rows(i + 1)
+            load_swap_notifications.clear()
+            return True
+    return False
+
+
 def log_download_event(
     action: str,
     teacher_name: str,
@@ -234,10 +295,12 @@ def log_download_event(
     start_d: date,
     end_d: date,
     items: list,
+    notify: bool = False,
 ):
-    """將下載/列印紀錄寫入『下載紀錄』，並同步寫入個人『調代課紀錄』與通知被調課老師。"""
+    """將下載/列印紀錄寫入『下載紀錄』與個人『調代課紀錄』（含來源IP與裝置），並依 notify 決定是否通知對方與課務編輯。"""
     now_str = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M:%S")
     ip, ua = get_client_info()
+    dev_summary = parse_device_summary(ua)
     summary = format_swap_summary(items)
 
     try:
@@ -255,11 +318,13 @@ def log_download_event(
             ws_t = get_or_create_worksheet(sh, TEACHER_SWAP_LOG_SHEET, TEACHER_SWAP_HEADERS)
             ws_t.append_row([
                 now_str, auth_u, teacher_name, action, leave_type, len(items),
-                start_d.strftime("%Y/%m/%d"), end_d.strftime("%Y/%m/%d"), summary,
+                start_d.strftime("%Y/%m/%d"), end_d.strftime("%Y/%m/%d"),
+                summary, ip, dev_summary, ua[:200],
             ])
             load_teacher_swap_logs.clear()
 
-        send_swap_notifications(sh, teacher_name, items, df_total)
+        if notify:
+            send_swap_notifications(sh, teacher_name, items, df_total)
     except Exception:
         pass
 
@@ -273,15 +338,18 @@ def save_teacher_swap_record(
     items: list,
     df_all: pd.DataFrame,
 ):
-    """手動將老師目前的調代課清單儲存到個人紀錄，並通知被調課老師。"""
+    """手動將老師目前的調代課清單儲存到個人紀錄（含來源IP與裝置），並通知被調課老師與課務編輯。"""
     sh = get_gsheet_workbook()
     ws_t = get_or_create_worksheet(sh, TEACHER_SWAP_LOG_SHEET, TEACHER_SWAP_HEADERS)
     now_str = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M:%S")
+    ip, ua = get_client_info()
+    dev_summary = parse_device_summary(ua)
     summary = format_swap_summary(items)
     ws_t.append_row([
         now_str, user_code.strip(), teacher_name.strip(),
         "手動儲存調課紀錄", leave_type, len(items),
-        start_d.strftime("%Y/%m/%d"), end_d.strftime("%Y/%m/%d"), summary,
+        start_d.strftime("%Y/%m/%d"), end_d.strftime("%Y/%m/%d"),
+        summary, ip, dev_summary, ua[:200],
     ])
     load_teacher_swap_logs.clear()
     send_swap_notifications(sh, teacher_name, items, df_all)
@@ -587,7 +655,7 @@ for k, v in {
     if k not in st.session_state:
         st.session_state[k] = v
 
-# ---------- 側邊欄：字體自訂 + 登入（老師職編／管理後台） ----------
+# ---------- 側邊欄：字體自訂 + 登入 + 個人調代課紀錄簡易呈現 ----------
 with st.sidebar:
     st.header("🎨 顯示設定")
     font_choice = st.selectbox(
@@ -745,6 +813,24 @@ with st.sidebar:
                                     f"❌ 密碼儲存失敗：{e}",
                                 )
                                 st.rerun()
+
+            with st.expander("📋 我的調代課紀錄（最近 5 筆）", expanded=True):
+                try:
+                    my_logs_sb = [
+                        r for r in load_teacher_swap_logs()
+                        if str(r.get("職編", "")).strip().lower() == disp_user.lower()
+                    ]
+                    if not my_logs_sb:
+                        st.caption("目前尚無個人調代課紀錄。")
+                    else:
+                        for r in reversed(my_logs_sb[-5:]):
+                            st.markdown(
+                                f"- **{r.get('時間', '')[:10]}**｜{r.get('假別', '')} {r.get('節數', '')} 節  \n"
+                                f"  <span style='font-size:0.85em;color:#57606a;'>{html.escape(r.get('調代課明細', '')[:36])}...</span>",
+                                unsafe_allow_html=True,
+                            )
+                except Exception:
+                    st.caption("暫時無法讀取紀錄。")
 
             if st.button("登出", use_container_width=True):
                 for k in ("auth_user", "auth_name", "auth_role", "swap_teacher_a", "q_teacher"):
@@ -1839,6 +1925,41 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
                                     st.rerun()
 
 
+@st.dialog("📩 是否通知被調課老師？")
+def show_download_confirm_dialog(
+    docx_bytes: bytes,
+    docx_filename: str,
+    form_teacher: str,
+    leave_type: str,
+    leave_start: date,
+    leave_end: date,
+    items: list,
+):
+    st.markdown("下載 Word 調代課單時，**是否要同時傳送通知給被調課老師與課務編輯？**")
+    c1, c2 = st.columns(2)
+    with c1:
+        st.download_button(
+            label="✅ 是，下載並通知對方",
+            data=docx_bytes,
+            file_name=docx_filename,
+            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            type="primary",
+            use_container_width=True,
+            on_click=log_download_event,
+            args=("下載Word調代課單(含通知)", form_teacher, leave_type, leave_start, leave_end, items, True),
+        )
+    with c2:
+        st.download_button(
+            label="❌ 否，僅下載不通知",
+            data=docx_bytes,
+            file_name=docx_filename,
+            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            use_container_width=True,
+            on_click=log_download_event,
+            args=("下載Word調代課單(未通知)", form_teacher, leave_type, leave_start, leave_end, items, False),
+        )
+
+
 # ---------- 三大功能頁籤 ----------
 tab_swap, tab_teacher, tab_class = st.tabs([
     "🔄 調代課查詢及出單",
@@ -2117,23 +2238,20 @@ with tab_swap:
                     )
                     components.html(print_html, height=56)
                 with bc2:
-                    st.download_button(
-                        label=f"📄 下載 Word 單（{len(st.session_state.swap_cart)} 節）",
-                        data=docx_bytes,
-                        file_name=docx_filename,
-                        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    if st.button(
+                        f"📄 下載 Word 單（{len(st.session_state.swap_cart)} 節）",
                         type="primary",
                         use_container_width=True,
-                        on_click=log_download_event,
-                        args=(
-                            "下載Word調代課單",
+                    ):
+                        show_download_confirm_dialog(
+                            docx_bytes,
+                            docx_filename,
                             form_teacher or "請假教師",
                             leave_type,
                             leave_start,
                             leave_end,
                             st.session_state.swap_cart,
-                        ),
-                    )
+                        )
                 with bc3:
                     if st.session_state.get("auth_user"):
                         if st.button("💾 儲存並通知對方", use_container_width=True):
@@ -2147,7 +2265,7 @@ with tab_swap:
                                     st.session_state.swap_cart,
                                     df_total,
                                 )
-                                st.success("✅ 已儲存並通知被調課老師！")
+                                st.success("✅ 已儲存並通知被調課老師與課務編輯！")
                             except Exception as e:
                                 st.error(f"儲存失敗：{e}")
                     else:
@@ -2180,6 +2298,25 @@ with tab_teacher:
             st.info("👆 請先選擇教師。")
         else:
             render_teacher_summary(df_total, q_teacher)
+
+            # 顯示該教師「已確認」的調課異動提醒（不更動原本每週固定課表）
+            try:
+                confirmed_n = [
+                    n for n in load_swap_notifications()
+                    if n.get("被通知教師姓名", "") == q_teacher
+                    and n.get("狀態", "") == "已確認"
+                ]
+                if confirmed_n:
+                    st.info(
+                        "📌 **已確認的調代課異動（單次調課，不影響固定週課表）：**\n\n"
+                        + "\n".join(
+                            f"- 與 **{n.get('申請教師', '')}** 老師（{n.get('類型', '')}）：原課程 `{n.get('原課程', '')}` ➔ 調入/對調 `{n.get('調入/對調課程', '')}`"
+                            for n in confirmed_n
+                        )
+                    )
+            except Exception:
+                pass
+
             df_qt = df_total[df_total["教師姓名"] == q_teacher]
             st.markdown(f"#### {q_teacher} 老師 週課表")
             st.caption("📱 手機或小螢幕可左右滑動檢視完整週課表。")
@@ -2234,21 +2371,51 @@ if st.session_state.get("auth_user"):
                 if not all_notifs:
                     st.info("目前尚未收到任何調課通知。")
                 else:
-                    df_n = pd.DataFrame(all_notifs)
-                    mask = (
-                        df_n["被通知教師職編"].astype(str).str.strip().str.lower() == me_code.lower()
-                    ) | (
-                        df_n["被通知教師姓名"].astype(str).str.strip() == me_name
-                    )
-                    df_n = df_n[mask]
-                    if len(df_n) == 0:
+                    my_notifs = [
+                        n for n in all_notifs
+                        if n.get("被通知教師職編", "").lower() == me_code.lower()
+                        or n.get("被通知教師姓名", "") == me_name
+                    ]
+                    if not my_notifs:
                         st.info("目前尚未收到其他老師的調課通知。")
                     else:
-                        st.dataframe(df_n.iloc[::-1].reset_index(drop=True), use_container_width=True)
+                        for idx, n in enumerate(reversed(my_notifs)):
+                            n_time = n.get("通知時間", "")
+                            n_code = n.get("被通知教師職編", "")
+                            n_app = n.get("申請教師", "")
+                            n_orig = n.get("原課程", "")
+                            n_tgt = n.get("調入/對調課程", "")
+                            n_kind = n.get("類型", "")
+                            n_status = n.get("狀態", "已通知")
+
+                            c_info, c_ok, c_del = st.columns([4.4, 1.1, 0.9])
+                            with c_info:
+                                badge_color = "#1a7f37" if n_status == "已確認" else "#0969da"
+                                st.markdown(
+                                    f"<div class='cart-card'>"
+                                    f"<span style='background:{badge_color};color:#fff;padding:2px 8px;border-radius:6px;font-size:0.85em;font-weight:700;margin-right:6px;'>{html.escape(n_status)}</span>"
+                                    f"<b>申請人：</b>{html.escape(n_app)}（{html.escape(n_kind)}）｜"
+                                    f"<span style='font-size:0.88em;color:#57606a;'>{html.escape(n_time)}</span><br>"
+                                    f"<b>原課程：</b>{html.escape(n_orig)} <b>➔ 調入/對調：</b>{html.escape(n_tgt)}"
+                                    f"</div>",
+                                    unsafe_allow_html=True,
+                                )
+                            with c_ok:
+                                if n_status != "已確認":
+                                    if st.button("✅ 確認調課", key=f"ok_notif_{idx}_{n_time}", use_container_width=True):
+                                        update_notification_status(n_time, n_code, n_orig, "已確認")
+                                        st.success("已確認！調課資訊已同步至您的課表提醒。")
+                                        st.rerun()
+                                else:
+                                    st.caption("✔ 已同步")
+                            with c_del:
+                                if st.button("🗑️ 刪除", key=f"del_notif_{idx}_{n_time}", use_container_width=True):
+                                    delete_swap_notification(n_time, n_code, n_orig)
+                                    st.rerun()
             except Exception as e:
                 st.warning(f"讀取『{NOTIFY_SHEET_NAME}』失敗：{e}")
 
-# ==================== 管理後台區塊（依角色分流） ====================
+# ==================== 管理後台區塊（依角色分流；課務編輯與人事無帳號管理） ====================
 if st.session_state.get("auth_user") and st.session_state.get("auth_role") != "教師":
     st.divider()
     role = st.session_state.get("auth_role", "人事")
