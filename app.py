@@ -135,42 +135,83 @@ def apply_dialog_theme_force():
             color: #111827 !important;
             -webkit-text-fill-color: #111827 !important;
         }}
-        /* 彈窗內的調課課表卡片（原課程、衝堂、可調課、週三禁調、已過期等）全部強制白底＋純黑字 */
-        div[role="dialog"] .tt-card, div[role="dialog"] .tt-card *,
-        div[data-testid="stDialog"] .tt-card, div[data-testid="stDialog"] .tt-card *,
-        div[data-testid="stModal"] .tt-card, div[data-testid="stModal"] .tt-card *,
-        dialog .tt-card, dialog .tt-card * {{
-            background-color: #ffffff !important;
-            color: #000000 !important;
-            -webkit-text-fill-color: #000000 !important;
+        /* 彈窗內的調課課表卡片：恢復各狀態底色與高對比文字 */
+        div[role="dialog"] .tt-card *,
+        div[data-testid="stDialog"] .tt-card *,
+        div[data-testid="stModal"] .tt-card *,
+        dialog .tt-card * {{
+            background-color: transparent !important;
         }}
-        div[role="dialog"] .tt-green, div[role="dialog"] .tt-green *,
-        div[data-testid="stDialog"] .tt-green, div[data-testid="stDialog"] .tt-green * {{
-            background-color: #ffffff !important; color: #000000 !important; -webkit-text-fill-color: #000000 !important;
+        div[role="dialog"] .tt-green, div[data-testid="stDialog"] .tt-green,
+        div[data-testid="stModal"] .tt-green, dialog .tt-green {{
+            background-color: #dafbe1 !important; border: 1.5px solid #2da44e !important; color: #116329 !important;
         }}
-        div[role="dialog"] .tt-red, div[role="dialog"] .tt-red *,
-        div[data-testid="stDialog"] .tt-red, div[data-testid="stDialog"] .tt-red * {{
-            background-color: #ffffff !important; color: #000000 !important; -webkit-text-fill-color: #000000 !important;
+        div[role="dialog"] .tt-green *, div[data-testid="stDialog"] .tt-green *,
+        div[data-testid="stModal"] .tt-green *, dialog .tt-green * {{
+            color: #116329 !important; -webkit-text-fill-color: #116329 !important;
         }}
-        div[role="dialog"] .tt-blue, div[role="dialog"] .tt-blue *,
-        div[data-testid="stDialog"] .tt-blue, div[data-testid="stDialog"] .tt-blue * {{
-            background-color: #ffffff !important; color: #000000 !important; -webkit-text-fill-color: #000000 !important;
+        div[role="dialog"] .tt-red, div[data-testid="stDialog"] .tt-red,
+        div[data-testid="stModal"] .tt-red, dialog .tt-red {{
+            background-color: #ffebe9 !important; border: 1.5px solid #cf222e !important; color: #82071e !important;
         }}
-        div[role="dialog"] .tt-done, div[role="dialog"] .tt-done *,
-        div[data-testid="stDialog"] .tt-done, div[data-testid="stDialog"] .tt-done * {{
-            background-color: #ffffff !important; color: #000000 !important; -webkit-text-fill-color: #000000 !important;
+        div[role="dialog"] .tt-red *, div[data-testid="stDialog"] .tt-red *,
+        div[data-testid="stModal"] .tt-red *, dialog .tt-red * {{
+            color: #82071e !important; -webkit-text-fill-color: #82071e !important;
         }}
-        div[role="dialog"] .tt-warn, div[role="dialog"] .tt-warn *,
-        div[data-testid="stDialog"] .tt-warn, div[data-testid="stDialog"] .tt-warn * {{
-            background-color: #ffffff !important; color: #000000 !important; -webkit-text-fill-color: #000000 !important;
+        div[role="dialog"] .tt-blue, div[data-testid="stDialog"] .tt-blue,
+        div[data-testid="stModal"] .tt-blue, dialog .tt-blue {{
+            background-color: #ddf4ff !important; border: 2px solid #0969da !important; color: #0550ae !important;
         }}
-        div[role="dialog"] .tt-banned, div[role="dialog"] .tt-banned *,
-        div[data-testid="stDialog"] .tt-banned, div[data-testid="stDialog"] .tt-banned * {{
-            background-color: #ffffff !important; color: #000000 !important; -webkit-text-fill-color: #000000 !important;
+        div[role="dialog"] .tt-blue *, div[data-testid="stDialog"] .tt-blue *,
+        div[data-testid="stModal"] .tt-blue *, dialog .tt-blue * {{
+            color: #0550ae !important; -webkit-text-fill-color: #0550ae !important;
         }}
-        div[role="dialog"] .tt-empty, div[role="dialog"] .tt-empty *,
-        div[data-testid="stDialog"] .tt-empty, div[data-testid="stDialog"] .tt-empty * {{
-            background-color: #ffffff !important; color: #000000 !important; -webkit-text-fill-color: #000000 !important;
+        div[role="dialog"] .tt-done, div[data-testid="stDialog"] .tt-done,
+        div[data-testid="stModal"] .tt-done, dialog .tt-done {{
+            background-color: #fbefff !important; border: 1.5px solid #8250df !important; color: #512a97 !important;
+        }}
+        div[role="dialog"] .tt-done *, div[data-testid="stDialog"] .tt-done *,
+        div[data-testid="stModal"] .tt-done *, dialog .tt-done * {{
+            color: #512a97 !important; -webkit-text-fill-color: #512a97 !important;
+        }}
+        div[role="dialog"] .tt-warn, div[data-testid="stDialog"] .tt-warn,
+        div[data-testid="stModal"] .tt-warn, dialog .tt-warn {{
+            background-color: #fff8c5 !important; border: 1.5px solid #bf8700 !important; color: #7d4e00 !important;
+        }}
+        div[role="dialog"] .tt-warn *, div[data-testid="stDialog"] .tt-warn *,
+        div[data-testid="stModal"] .tt-warn *, dialog .tt-warn * {{
+            color: #7d4e00 !important; -webkit-text-fill-color: #7d4e00 !important;
+        }}
+        div[role="dialog"] .tt-banned, div[data-testid="stDialog"] .tt-banned,
+        div[data-testid="stModal"] .tt-banned, dialog .tt-banned {{
+            background-color: #eaeef2 !important; border: 1.5px solid #6e7781 !important; color: #424a53 !important;
+        }}
+        div[role="dialog"] .tt-banned *, div[data-testid="stDialog"] .tt-banned *,
+        div[data-testid="stModal"] .tt-banned *, dialog .tt-banned * {{
+            color: #424a53 !important; -webkit-text-fill-color: #424a53 !important;
+        }}
+        div[role="dialog"] .tt-empty, div[data-testid="stDialog"] .tt-empty,
+        div[data-testid="stModal"] .tt-empty, dialog .tt-empty {{
+            background-color: #f8fafc !important; border: 1.5px dashed #94a3b8 !important; color: #475569 !important;
+        }}
+        div[role="dialog"] .tt-empty *, div[data-testid="stDialog"] .tt-empty *,
+        div[data-testid="stModal"] .tt-empty *, dialog .tt-empty * {{
+            color: #475569 !important; -webkit-text-fill-color: #475569 !important;
+        }}
+        /* 午休時間横幅拉滿 */
+        div[role="dialog"] .noon-divider,
+        div[data-testid="stDialog"] .noon-divider,
+        div[data-testid="stModal"] .noon-divider,
+        dialog .noon-divider {{
+            width: 100% !important;
+            background-color: #1f2328 !important;
+            color: #ffffff !important;
+            -webkit-text-fill-color: #ffffff !important;
+            text-align: center !important;
+            padding: 6px 0 !important;
+            border-radius: 6px !important;
+            letter-spacing: 6px !important;
+            font-weight: 700 !important;
         }}
     """
     components.html(
@@ -276,18 +317,27 @@ def apply_dialog_theme_force():
             color: #111827 !important;
             -webkit-text-fill-color: #111827 !important;
         }}
-        /* 彈窗內的調課課表卡片全部強制白底＋純黑字 */
-        div[role="dialog"] .tt-card, div[role="dialog"] .tt-card *,
-        div[role="dialog"] .tt-green, div[role="dialog"] .tt-green *,
-        div[role="dialog"] .tt-red, div[role="dialog"] .tt-red *,
-        div[role="dialog"] .tt-blue, div[role="dialog"] .tt-blue *,
-        div[role="dialog"] .tt-done, div[role="dialog"] .tt-done *,
-        div[role="dialog"] .tt-warn, div[role="dialog"] .tt-warn *,
-        div[role="dialog"] .tt-banned, div[role="dialog"] .tt-banned *,
-        div[role="dialog"] .tt-empty, div[role="dialog"] .tt-empty * {{
-            background-color: #ffffff !important;
-            color: #000000 !important;
-            -webkit-text-fill-color: #000000 !important;
+        /* 彈窗內的調課課表卡片：恢復各狀態底色與高對比文字 */
+        div[role="dialog"] .tt-card * {{ background-color: transparent !important; }}
+        div[role="dialog"] .tt-green {{ background-color: #dafbe1 !important; border: 1.5px solid #2da44e !important; color: #116329 !important; }}
+        div[role="dialog"] .tt-green * {{ color: #116329 !important; -webkit-text-fill-color: #116329 !important; }}
+        div[role="dialog"] .tt-red {{ background-color: #ffebe9 !important; border: 1.5px solid #cf222e !important; color: #82071e !important; }}
+        div[role="dialog"] .tt-red * {{ color: #82071e !important; -webkit-text-fill-color: #82071e !important; }}
+        div[role="dialog"] .tt-blue {{ background-color: #ddf4ff !important; border: 2px solid #0969da !important; color: #0550ae !important; }}
+        div[role="dialog"] .tt-blue * {{ color: #0550ae !important; -webkit-text-fill-color: #0550ae !important; }}
+        div[role="dialog"] .tt-done {{ background-color: #fbefff !important; border: 1.5px solid #8250df !important; color: #512a97 !important; }}
+        div[role="dialog"] .tt-done * {{ color: #512a97 !important; -webkit-text-fill-color: #512a97 !important; }}
+        div[role="dialog"] .tt-warn {{ background-color: #fff8c5 !important; border: 1.5px solid #bf8700 !important; color: #7d4e00 !important; }}
+        div[role="dialog"] .tt-warn * {{ color: #7d4e00 !important; -webkit-text-fill-color: #7d4e00 !important; }}
+        div[role="dialog"] .tt-banned {{ background-color: #eaeef2 !important; border: 1.5px solid #6e7781 !important; color: #424a53 !important; }}
+        div[role="dialog"] .tt-banned * {{ color: #424a53 !important; -webkit-text-fill-color: #424a53 !important; }}
+        div[role="dialog"] .tt-empty {{ background-color: #f8fafc !important; border: 1.5px dashed #94a3b8 !important; color: #475569 !important; }}
+        div[role="dialog"] .tt-empty * {{ color: #475569 !important; -webkit-text-fill-color: #475569 !important; }}
+        div[role="dialog"] .noon-divider {{
+            width: 100% !important; background-color: #1f2328 !important;
+            color: #ffffff !important; -webkit-text-fill-color: #ffffff !important;
+            text-align: center !important; padding: 6px 0 !important;
+            border-radius: 6px !important; letter-spacing: 6px !important; font-weight: 700 !important;
         }}
         </style>
         """,
@@ -325,22 +375,43 @@ def apply_dialog_theme_force():
                     el.style.setProperty('-webkit-text-fill-color', DTXT, 'important');
                     el.style.setProperty('border-color', DBDR, 'important');
                 }});
-                // 彈窗內一般文字（班級、代課時段、勾選框、搜尋標籤、下載通知確認文字）強制純白/純黑
+                // 彈窗內一般文字（排除警告框、課表卡片、按鈕與午休橫幅，避免切換調課/代課時文字變白）
                 const dlgRoots = 'div[role="dialog"], div[data-testid="stDialog"], div[data-testid="stModal"], dialog';
                 doc.querySelectorAll(dlgRoots).forEach(root => {{
                     root.querySelectorAll('h1, h2, h3, h4, h5, h6, p, span, label, small, strong, b, div[data-testid="stCaptionContainer"] *, div[data-testid="stCheckbox"] label *, div[data-testid="stWidgetLabel"] *, div[data-testid="stMarkdownContainer"] *').forEach(el => {{
-                        if (el.closest('div[data-testid="stAlert"]') || el.closest('.tt-card')) {{
+                        if (el.closest('div[data-testid="stAlert"]') || el.closest('.tt-card') || el.closest('button') || el.closest('.noon-divider')) {{
                             return;
                         }}
                         el.style.setProperty('color', DTXT, 'important');
                         el.style.setProperty('-webkit-text-fill-color', DTXT, 'important');
                     }});
                 }});
-                // 彈窗內的調課卡片（含課名、教師、不可調、已過當下時間、■原課程）一律強制白底黑字
-                doc.querySelectorAll('div[role="dialog"] .tt-card, div[role="dialog"] .tt-card *, div[data-testid="stDialog"] .tt-card, div[data-testid="stDialog"] .tt-card *').forEach(el => {{
-                    el.style.setProperty('background-color', '#ffffff', 'important');
-                    el.style.setProperty('color', '#000000', 'important');
-                    el.style.setProperty('-webkit-text-fill-color', '#000000', 'important');
+                // 彈窗內的調課卡片：明確設定各狀態底色與文字顏色
+                const cardPalette = {{
+                    'tt-green':  {{ bg: '#dafbe1', fg: '#116329', bdr: '1.5px solid #2da44e' }},
+                    'tt-red':    {{ bg: '#ffebe9', fg: '#82071e', bdr: '1.5px solid #cf222e' }},
+                    'tt-blue':   {{ bg: '#ddf4ff', fg: '#0550ae', bdr: '2px solid #0969da' }},
+                    'tt-done':   {{ bg: '#fbefff', fg: '#512a97', bdr: '1.5px solid #8250df' }},
+                    'tt-warn':   {{ bg: '#fff8c5', fg: '#7d4e00', bdr: '1.5px solid #bf8700' }},
+                    'tt-banned': {{ bg: '#eaeef2', fg: '#424a53', bdr: '1.5px solid #6e7781' }},
+                    'tt-empty':  {{ bg: '#f8fafc', fg: '#475569', bdr: '1.5px dashed #94a3b8' }}
+                }};
+                Object.entries(cardPalette).forEach(([cls, pal]) => {{
+                    doc.querySelectorAll('div[role="dialog"] .' + cls + ', div[data-testid="stDialog"] .' + cls).forEach(card => {{
+                        card.style.setProperty('background-color', pal.bg, 'important');
+                        card.style.setProperty('border', pal.bdr, 'important');
+                        card.style.setProperty('color', pal.fg, 'important');
+                        card.querySelectorAll('*').forEach(ch => {{
+                            ch.style.setProperty('background-color', 'transparent', 'important');
+                            ch.style.setProperty('color', pal.fg, 'important');
+                            ch.style.setProperty('-webkit-text-fill-color', pal.fg, 'important');
+                        }});
+                    }});
+                }});
+                doc.querySelectorAll('div[role="dialog"] .noon-divider, div[data-testid="stDialog"] .noon-divider').forEach(el => {{
+                    el.style.setProperty('background-color', '#1f2328', 'important');
+                    el.style.setProperty('color', '#ffffff', 'important');
+                    el.style.setProperty('-webkit-text-fill-color', '#ffffff', 'important');
                 }});
                 // 彈窗內的警告框 (st.error/warning/success/info) 強制深黑字
                 doc.querySelectorAll('div[role="dialog"] div[data-testid="stAlert"] *').forEach(el => {{
@@ -1483,18 +1554,21 @@ st.markdown(
         -webkit-text-fill-color: {text_main} !important;
         border-color: {border_col} !important;
     }}
-    div[role="dialog"] .tt-card, div[role="dialog"] .tt-card *,
-    div[role="dialog"] .tt-green, div[role="dialog"] .tt-green *,
-    div[role="dialog"] .tt-red, div[role="dialog"] .tt-red *,
-    div[role="dialog"] .tt-blue, div[role="dialog"] .tt-blue *,
-    div[role="dialog"] .tt-done, div[role="dialog"] .tt-done *,
-    div[role="dialog"] .tt-warn, div[role="dialog"] .tt-warn *,
-    div[role="dialog"] .tt-banned, div[role="dialog"] .tt-banned *,
-    div[role="dialog"] .tt-empty, div[role="dialog"] .tt-empty * {{
-        background-color: #ffffff !important;
-        color: #000000 !important;
-        -webkit-text-fill-color: #000000 !important;
-    }}
+    div[role="dialog"] .tt-card * {{ background-color: transparent !important; }}
+    div[role="dialog"] .tt-green {{ background-color: #dafbe1 !important; border: 1.5px solid #2da44e !important; color: #116329 !important; }}
+    div[role="dialog"] .tt-green * {{ color: #116329 !important; -webkit-text-fill-color: #116329 !important; }}
+    div[role="dialog"] .tt-red {{ background-color: #ffebe9 !important; border: 1.5px solid #cf222e !important; color: #82071e !important; }}
+    div[role="dialog"] .tt-red * {{ color: #82071e !important; -webkit-text-fill-color: #82071e !important; }}
+    div[role="dialog"] .tt-blue {{ background-color: #ddf4ff !important; border: 2px solid #0969da !important; color: #0550ae !important; }}
+    div[role="dialog"] .tt-blue * {{ color: #0550ae !important; -webkit-text-fill-color: #0550ae !important; }}
+    div[role="dialog"] .tt-done {{ background-color: #fbefff !important; border: 1.5px solid #8250df !important; color: #512a97 !important; }}
+    div[role="dialog"] .tt-done * {{ color: #512a97 !important; -webkit-text-fill-color: #512a97 !important; }}
+    div[role="dialog"] .tt-warn {{ background-color: #fff8c5 !important; border: 1.5px solid #bf8700 !important; color: #7d4e00 !important; }}
+    div[role="dialog"] .tt-warn * {{ color: #7d4e00 !important; -webkit-text-fill-color: #7d4e00 !important; }}
+    div[role="dialog"] .tt-banned {{ background-color: #eaeef2 !important; border: 1.5px solid #6e7781 !important; color: #424a53 !important; }}
+    div[role="dialog"] .tt-banned * {{ color: #424a53 !important; -webkit-text-fill-color: #424a53 !important; }}
+    div[role="dialog"] .tt-empty {{ background-color: #f8fafc !important; border: 1.5px dashed #94a3b8 !important; color: #475569 !important; }}
+    div[role="dialog"] .tt-empty * {{ color: #475569 !important; -webkit-text-fill-color: #475569 !important; }}
 
     /* ===== 3. 一般文字（主頁面 & 側邊欄） ===== */
     .stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp h5, .stApp h6,
@@ -1800,10 +1874,19 @@ st.markdown(
     .tt-subj {{ font-weight: 700; font-size: 1.08em; }}
     .tt-meta {{ font-size: 0.95em; margin-top: 3px; }}
     .tt-badge {{ font-size: 0.86em; margin-top: 4px; font-weight: 600; }}
-    .noon-divider {{ border-top: 4px solid #1f2328; margin: 10px 0 12px 0; text-align: center; position: relative; }}
-    .noon-label {{
-        background: #1f2328; color: #ffffff !important; font-size: 0.85em; font-weight: 700;
-        padding: 2px 14px; border-radius: 12px; display: inline-block; margin-top: -12px;
+    .noon-divider {{
+        width: 100%;
+        background: #1f2328 !important;
+        color: #ffffff !important;
+        -webkit-text-fill-color: #ffffff !important;
+        font-size: 0.92em;
+        font-weight: 700;
+        text-align: center;
+        padding: 6px 0;
+        margin: 10px 0 12px 0;
+        border-radius: 6px;
+        letter-spacing: 6px;
+        box-sizing: border-box;
     }}
     .teacher-info-box {{
         background: {info_bg}; color: {text_main} !important; border: 1px solid {border_col};
@@ -2596,7 +2679,7 @@ def try_add_swap(item: dict):
 
 def render_noon_line():
     st.markdown(
-        "<div class='noon-divider'><span class='noon-label'>午休時間</span></div>",
+        "<div class='noon-divider'>午休時間</div>",
         unsafe_allow_html=True,
     )
 
