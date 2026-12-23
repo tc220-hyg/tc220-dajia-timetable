@@ -77,215 +77,81 @@ PERIOD_SHORT = {
 TW_TZ = timezone(timedelta(hours=8))
 
 
-# ---------- 彈窗深/淺色雙重強制同步（CSS + JS） ----------
+# ---------- 彈窗深/淺色雙重強制同步（純精準 CSS，避免切換模式時文字變白） ----------
 def apply_dialog_theme_force():
     is_d = "深色" in st.session_state.get("theme_mode", "淺色")
     dbg = "#0f172a" if is_d else "#ffffff"
     dsurf = "#1e293b" if is_d else "#f8fafc"
-    dtxt = "#ffffff" if is_d else "#111827"
-    dplaceholder = "#cbd5e1" if is_d else "#64748b"
+    dtxt = "#f8fafc" if is_d else "#111827"
+    dplaceholder = "#94a3b8" if is_d else "#64748b"
     dbdr = "#475569" if is_d else "#cbd5e1"
     scheme = "dark" if is_d else "light"
-
-    # 直接把強制 CSS 注入 parent.document.head，確保跨 iframe / stDialog / <dialog> / ::placeholder 100% 生效
-    _force_css = f"""
-        div[role="dialog"], div[data-testid="stDialog"], div[data-testid="stModal"], dialog,
-        div[role="dialog"] > div, div[data-testid="stDialog"] > div, div[data-testid="stModal"] > div, dialog > div,
-        div[role="dialog"] section, div[data-testid="stDialog"] section, div[data-testid="stModal"] section,
-        div[role="dialog"] main, div[data-testid="stDialog"] main, div[data-testid="stModal"] main {{
-            color-scheme: {scheme} !important;
-            background-color: {dbg} !important;
-            color: {dtxt} !important;
-        }}
-        div[role="dialog"] h1, div[role="dialog"] h2, div[role="dialog"] h3, div[role="dialog"] h4, div[role="dialog"] h5,
-        div[role="dialog"] p, div[role="dialog"] span, div[role="dialog"] label, div[role="dialog"] small, div[role="dialog"] strong, div[role="dialog"] b,
-        div[data-testid="stDialog"] h1, div[data-testid="stDialog"] h2, div[data-testid="stDialog"] h3, div[data-testid="stDialog"] h4, div[data-testid="stDialog"] h5,
-        div[data-testid="stDialog"] p, div[data-testid="stDialog"] span, div[data-testid="stDialog"] label, div[data-testid="stDialog"] small, div[data-testid="stDialog"] strong, div[data-testid="stDialog"] b,
-        div[data-testid="stModal"] p, div[data-testid="stModal"] span, div[data-testid="stModal"] label, div[data-testid="stModal"] div,
-        dialog p, dialog span, dialog label, dialog strong, dialog b,
-        div[role="dialog"] div[data-testid="stCheckbox"] label *,
-        div[data-testid="stDialog"] div[data-testid="stCheckbox"] label *,
-        div[role="dialog"] div[data-testid="stWidgetLabel"] *,
-        div[data-testid="stDialog"] div[data-testid="stWidgetLabel"] *,
-        div[role="dialog"] div[data-testid="stCaptionContainer"] *,
-        div[data-testid="stDialog"] div[data-testid="stCaptionContainer"] *,
-        div[role="dialog"] div[data-testid="stMarkdownContainer"] *,
-        div[data-testid="stDialog"] div[data-testid="stMarkdownContainer"] * {{
-            color: {dtxt} !important;
-            -webkit-text-fill-color: {dtxt} !important;
-        }}
-        div[role="dialog"] input, div[data-testid="stDialog"] input, dialog input,
-        div[role="dialog"] textarea, div[data-testid="stDialog"] textarea, dialog textarea,
-        div[role="dialog"] div[data-baseweb="input"], div[data-testid="stDialog"] div[data-baseweb="input"],
-        div[role="dialog"] div[data-baseweb="base-input"], div[data-testid="stDialog"] div[data-baseweb="base-input"],
-        div[role="dialog"] div[data-baseweb="select"] > div, div[data-testid="stDialog"] div[data-baseweb="select"] > div,
-        div[role="dialog"] div[data-baseweb="select"] span, div[data-testid="stDialog"] div[data-baseweb="select"] span {{
-            background-color: {dsurf} !important;
-            color: {dtxt} !important;
-            -webkit-text-fill-color: {dtxt} !important;
-            border-color: {dbdr} !important;
-        }}
-        div[role="dialog"] input::placeholder, div[data-testid="stDialog"] input::placeholder, dialog input::placeholder,
-        div[role="dialog"] textarea::placeholder, div[data-testid="stDialog"] textarea::placeholder {{
-            color: {dplaceholder} !important;
-            -webkit-text-fill-color: {dplaceholder} !important;
-            opacity: 1 !important;
-        }}
-        div[role="dialog"] div[data-testid="stAlert"] *, div[data-testid="stDialog"] div[data-testid="stAlert"] * {{
-            color: #111827 !important;
-            -webkit-text-fill-color: #111827 !important;
-        }}
-        /* 彈窗內的調課課表卡片：恢復各狀態底色與高對比文字 */
-        div[role="dialog"] .tt-card *,
-        div[data-testid="stDialog"] .tt-card *,
-        div[data-testid="stModal"] .tt-card *,
-        dialog .tt-card * {{
-            background-color: transparent !important;
-        }}
-        div[role="dialog"] .tt-green, div[data-testid="stDialog"] .tt-green,
-        div[data-testid="stModal"] .tt-green, dialog .tt-green {{
-            background-color: #dafbe1 !important; border: 1.5px solid #2da44e !important; color: #116329 !important;
-        }}
-        div[role="dialog"] .tt-green *, div[data-testid="stDialog"] .tt-green *,
-        div[data-testid="stModal"] .tt-green *, dialog .tt-green * {{
-            color: #116329 !important; -webkit-text-fill-color: #116329 !important;
-        }}
-        div[role="dialog"] .tt-red, div[data-testid="stDialog"] .tt-red,
-        div[data-testid="stModal"] .tt-red, dialog .tt-red {{
-            background-color: #ffebe9 !important; border: 1.5px solid #cf222e !important; color: #82071e !important;
-        }}
-        div[role="dialog"] .tt-red *, div[data-testid="stDialog"] .tt-red *,
-        div[data-testid="stModal"] .tt-red *, dialog .tt-red * {{
-            color: #82071e !important; -webkit-text-fill-color: #82071e !important;
-        }}
-        div[role="dialog"] .tt-blue, div[data-testid="stDialog"] .tt-blue,
-        div[data-testid="stModal"] .tt-blue, dialog .tt-blue {{
-            background-color: #ddf4ff !important; border: 2px solid #0969da !important; color: #0550ae !important;
-        }}
-        div[role="dialog"] .tt-blue *, div[data-testid="stDialog"] .tt-blue *,
-        div[data-testid="stModal"] .tt-blue *, dialog .tt-blue * {{
-            color: #0550ae !important; -webkit-text-fill-color: #0550ae !important;
-        }}
-        div[role="dialog"] .tt-done, div[data-testid="stDialog"] .tt-done,
-        div[data-testid="stModal"] .tt-done, dialog .tt-done {{
-            background-color: #fbefff !important; border: 1.5px solid #8250df !important; color: #512a97 !important;
-        }}
-        div[role="dialog"] .tt-done *, div[data-testid="stDialog"] .tt-done *,
-        div[data-testid="stModal"] .tt-done *, dialog .tt-done * {{
-            color: #512a97 !important; -webkit-text-fill-color: #512a97 !important;
-        }}
-        div[role="dialog"] .tt-warn, div[data-testid="stDialog"] .tt-warn,
-        div[data-testid="stModal"] .tt-warn, dialog .tt-warn {{
-            background-color: #fff8c5 !important; border: 1.5px solid #bf8700 !important; color: #7d4e00 !important;
-        }}
-        div[role="dialog"] .tt-warn *, div[data-testid="stDialog"] .tt-warn *,
-        div[data-testid="stModal"] .tt-warn *, dialog .tt-warn * {{
-            color: #7d4e00 !important; -webkit-text-fill-color: #7d4e00 !important;
-        }}
-        div[role="dialog"] .tt-banned, div[data-testid="stDialog"] .tt-banned,
-        div[data-testid="stModal"] .tt-banned, dialog .tt-banned {{
-            background-color: #eaeef2 !important; border: 1.5px solid #6e7781 !important; color: #424a53 !important;
-        }}
-        div[role="dialog"] .tt-banned *, div[data-testid="stDialog"] .tt-banned *,
-        div[data-testid="stModal"] .tt-banned *, dialog .tt-banned * {{
-            color: #424a53 !important; -webkit-text-fill-color: #424a53 !important;
-        }}
-        div[role="dialog"] .tt-empty, div[data-testid="stDialog"] .tt-empty,
-        div[data-testid="stModal"] .tt-empty, dialog .tt-empty {{
-            background-color: #f8fafc !important; border: 1.5px dashed #94a3b8 !important; color: #475569 !important;
-        }}
-        div[role="dialog"] .tt-empty *, div[data-testid="stDialog"] .tt-empty *,
-        div[data-testid="stModal"] .tt-empty *, dialog .tt-empty * {{
-            color: #475569 !important; -webkit-text-fill-color: #475569 !important;
-        }}
-        /* 午休時間横幅拉滿 */
-        div[role="dialog"] .noon-divider,
-        div[data-testid="stDialog"] .noon-divider,
-        div[data-testid="stModal"] .noon-divider,
-        dialog .noon-divider {{
-            width: 100% !important;
-            background-color: #1f2328 !important;
-            color: #ffffff !important;
-            -webkit-text-fill-color: #ffffff !important;
-            text-align: center !important;
-            padding: 6px 0 !important;
-            border-radius: 6px !important;
-            letter-spacing: 6px !important;
-            font-weight: 700 !important;
-        }}
-    """
-    components.html(
-        f"""
-        <script>
-        (function() {{
-            try {{
-                const doc = window.parent.document;
-                const old = doc.getElementById('djsh-dialog-force-style');
-                if (old) old.remove();
-                const style = doc.createElement('style');
-                style.id = 'djsh-dialog-force-style';
-                style.textContent = {repr(_force_css)};
-                doc.head.appendChild(style);
-            }} catch (e) {{}}
-        }})();
-        </script>
-        """,
-        height=0,
-    )
 
     st.markdown(
         f"""
         <style>
+        /* 彈窗外框與底色 */
         div[role="dialog"],
         div[role="dialog"] > div,
-        div[role="dialog"] > div > div,
-        div[role="dialog"] section,
-        div[role="dialog"] header,
-        div[role="dialog"] main,
-        div[role="dialog"] div[data-testid="stVerticalBlock"],
-        div[role="dialog"] div[data-testid="stHorizontalBlock"],
-        div[role="dialog"] div[data-testid="stElementContainer"],
-        div[role="dialog"] div[data-testid="stMarkdown"],
-        div[role="dialog"] div[data-testid="stMarkdownContainer"],
         div[data-testid="stDialog"],
         div[data-testid="stDialog"] > div,
-        div[data-testid="stDialog"] > div > div,
         div[data-testid="stModal"],
         div[data-testid="stModal"] > div,
-        div[data-baseweb="modal"],
-        div[data-baseweb="modal"] > div {{
+        dialog {{
             color-scheme: {scheme} !important;
             background-color: {dbg} !important;
             color: {dtxt} !important;
         }}
-        /* 彈窗一般文字（標題、班級、代課時段、勾選框、搜尋框標籤、下拉標籤） */
-        div[role="dialog"] h1,
-        div[role="dialog"] h2,
-        div[role="dialog"] h3,
-        div[role="dialog"] h4,
-        div[role="dialog"] h5,
-        div[role="dialog"] p,
-        div[role="dialog"] span,
-        div[role="dialog"] label,
-        div[role="dialog"] small,
-        div[role="dialog"] strong,
-        div[role="dialog"] b,
-        div[role="dialog"] div[data-testid="stCaptionContainer"] *,
-        div[role="dialog"] div[data-testid="stCheckbox"] label *,
-        div[role="dialog"] div[data-testid="stRadio"] label *,
+        /* 彈窗一般文字（排除按鈕、警告框、課表卡片、午休橫幅） */
+        div[role="dialog"] h1, div[role="dialog"] h2, div[role="dialog"] h3,
+        div[role="dialog"] h4, div[role="dialog"] h5,
+        div[role="dialog"] p, div[role="dialog"] label,
+        div[role="dialog"] small, div[role="dialog"] strong, div[role="dialog"] b,
         div[role="dialog"] div[data-testid="stWidgetLabel"] *,
-        div[role="dialog"] div[data-testid="stMarkdownContainer"] * {{
+        div[role="dialog"] div[data-testid="stCaptionContainer"] *,
+        div[role="dialog"] div[data-testid="stCheckbox"] label * {{
             color: {dtxt} !important;
+            -webkit-text-fill-color: {dtxt} !important;
         }}
-        /* 彈窗輸入框與下拉選單 */
+        /* 彈窗內次要按鈕（未選取的調課／代課、一般操作按鈕）強制高對比 */
+        div[role="dialog"] button[data-testid="baseButton-secondary"],
+        div[role="dialog"] button[kind="secondary"] {{
+            background-color: {dsurf} !important;
+            color: {dtxt} !important;
+            border: 1.5px solid {dbdr} !important;
+        }}
+        div[role="dialog"] button[data-testid="baseButton-secondary"] *,
+        div[role="dialog"] button[kind="secondary"] * {{
+            color: {dtxt} !important;
+            -webkit-text-fill-color: {dtxt} !important;
+        }}
+        /* 彈窗內主要按鈕（目前選取的調課／代課、確認按鈕）固定藍底白字 */
+        div[role="dialog"] button[data-testid="baseButton-primary"],
+        div[role="dialog"] button[kind="primary"] {{
+            background-color: #0969da !important;
+            border-color: #0969da !important;
+            color: #ffffff !important;
+        }}
+        div[role="dialog"] button[data-testid="baseButton-primary"] *,
+        div[role="dialog"] button[kind="primary"] * {{
+            color: #ffffff !important;
+            -webkit-text-fill-color: #ffffff !important;
+        }}
+        /* 右上角預設關閉 X 按鈕確保清晰可見 */
+        div[role="dialog"] button[aria-label="Close"],
+        div[role="dialog"] button[aria-label="Close"] svg {{
+            color: {dtxt} !important;
+            fill: {dtxt} !important;
+            background: transparent !important;
+            opacity: 1 !important;
+        }}
+        /* 輸入框與下拉選單 */
         div[role="dialog"] input,
         div[role="dialog"] textarea,
         div[role="dialog"] div[data-baseweb="input"],
         div[role="dialog"] div[data-baseweb="base-input"],
-        div[role="dialog"] div[data-baseweb="select"],
         div[role="dialog"] div[data-baseweb="select"] > div,
-        div[role="dialog"] div[data-baseweb="select"] span,
-        div[role="dialog"] div[data-baseweb="select"] input {{
+        div[role="dialog"] div[data-baseweb="select"] span {{
             background-color: {dsurf} !important;
             color: {dtxt} !important;
             -webkit-text-fill-color: {dtxt} !important;
@@ -295,29 +161,18 @@ def apply_dialog_theme_force():
         div[role="dialog"] textarea::placeholder {{
             color: {dplaceholder} !important;
             -webkit-text-fill-color: {dplaceholder} !important;
+            opacity: 1 !important;
         }}
-        div[role="dialog"] button[aria-label="Close"],
-        div[role="dialog"] button[aria-label="Close"] svg {{
-            color: {dtxt} !important;
-            fill: {dtxt} !important;
-            background: transparent !important;
-        }}
-        /* 彈窗內提示框 (st.error / st.warning / st.success / st.info)：固定高對比淺底 + 純黑字 */
-        div[role="dialog"] div[data-testid="stAlert"],
-        div[role="dialog"] div[data-testid="stNotification"] {{
+        /* 提示框 (st.error / st.warning / st.success / st.info) 固定淺底深黑字 */
+        div[role="dialog"] div[data-testid="stAlert"] {{
             background-color: #ffffff !important;
             border-radius: 8px !important;
         }}
-        div[role="dialog"] div[data-testid="stAlert"] p,
-        div[role="dialog"] div[data-testid="stAlert"] span,
-        div[role="dialog"] div[data-testid="stAlert"] strong,
-        div[role="dialog"] div[data-testid="stAlert"] b,
-        div[role="dialog"] div[data-testid="stAlert"] div,
-        div[role="dialog"] div[data-testid="stAlert"] li {{
+        div[role="dialog"] div[data-testid="stAlert"] * {{
             color: #111827 !important;
             -webkit-text-fill-color: #111827 !important;
         }}
-        /* 彈窗內的調課課表卡片：恢復各狀態底色與高對比文字 */
+        /* 課表卡片：各狀態底色與高對比文字 */
         div[role="dialog"] .tt-card * {{ background-color: transparent !important; }}
         div[role="dialog"] .tt-green {{ background-color: #dafbe1 !important; border: 1.5px solid #2da44e !important; color: #116329 !important; }}
         div[role="dialog"] .tt-green * {{ color: #116329 !important; -webkit-text-fill-color: #116329 !important; }}
@@ -333,99 +188,21 @@ def apply_dialog_theme_force():
         div[role="dialog"] .tt-banned * {{ color: #424a53 !important; -webkit-text-fill-color: #424a53 !important; }}
         div[role="dialog"] .tt-empty {{ background-color: #f8fafc !important; border: 1.5px dashed #94a3b8 !important; color: #475569 !important; }}
         div[role="dialog"] .tt-empty * {{ color: #475569 !important; -webkit-text-fill-color: #475569 !important; }}
+        /* 午休橫幅 */
         div[role="dialog"] .noon-divider {{
-            width: 100% !important; background-color: #1f2328 !important;
-            color: #ffffff !important; -webkit-text-fill-color: #ffffff !important;
-            text-align: center !important; padding: 6px 0 !important;
-            border-radius: 6px !important; letter-spacing: 6px !important; font-weight: 700 !important;
+            width: 100% !important;
+            background-color: #1f2328 !important;
+            color: #ffffff !important;
+            -webkit-text-fill-color: #ffffff !important;
+            text-align: center !important;
+            padding: 6px 0 !important;
+            border-radius: 6px !important;
+            letter-spacing: 6px !important;
+            font-weight: 700 !important;
         }}
         </style>
         """,
         unsafe_allow_html=True,
-    )
-
-    components.html(
-        f"""
-        <script>
-        (function() {{
-            const DBG = "{dbg}";
-            const DSURF = "{dsurf}";
-            const DTXT = "{dtxt}";
-            const DBDR = "{dbdr}";
-            function paintDialog() {{
-                let doc = document;
-                try {{ doc = window.parent.document; }} catch (e) {{}}
-                const selectors = [
-                    'div[role="dialog"]',
-                    'div[data-testid="stDialog"] > div',
-                    'div[data-testid="stModal"] > div',
-                    'div[data-baseweb="modal"] > div',
-                    'dialog'
-                ];
-                selectors.forEach(sel => {{
-                    doc.querySelectorAll(sel).forEach(el => {{
-                        el.style.setProperty('background-color', DBG, 'important');
-                        el.style.setProperty('color', DTXT, 'important');
-                        el.style.setProperty('border', '1px solid ' + DBDR, 'important');
-                    }});
-                }});
-                doc.querySelectorAll('div[role="dialog"] input, div[role="dialog"] div[data-baseweb="select"] > div').forEach(el => {{
-                    el.style.setProperty('background-color', DSURF, 'important');
-                    el.style.setProperty('color', DTXT, 'important');
-                    el.style.setProperty('-webkit-text-fill-color', DTXT, 'important');
-                    el.style.setProperty('border-color', DBDR, 'important');
-                }});
-                // 彈窗內一般文字（排除警告框、課表卡片、按鈕與午休橫幅，避免切換調課/代課時文字變白）
-                const dlgRoots = 'div[role="dialog"], div[data-testid="stDialog"], div[data-testid="stModal"], dialog';
-                doc.querySelectorAll(dlgRoots).forEach(root => {{
-                    root.querySelectorAll('h1, h2, h3, h4, h5, h6, p, span, label, small, strong, b, div[data-testid="stCaptionContainer"] *, div[data-testid="stCheckbox"] label *, div[data-testid="stWidgetLabel"] *, div[data-testid="stMarkdownContainer"] *').forEach(el => {{
-                        if (el.closest('div[data-testid="stAlert"]') || el.closest('.tt-card') || el.closest('button') || el.closest('.noon-divider')) {{
-                            return;
-                        }}
-                        el.style.setProperty('color', DTXT, 'important');
-                        el.style.setProperty('-webkit-text-fill-color', DTXT, 'important');
-                    }});
-                }});
-                // 彈窗內的調課卡片：明確設定各狀態底色與文字顏色
-                const cardPalette = {{
-                    'tt-green':  {{ bg: '#dafbe1', fg: '#116329', bdr: '1.5px solid #2da44e' }},
-                    'tt-red':    {{ bg: '#ffebe9', fg: '#82071e', bdr: '1.5px solid #cf222e' }},
-                    'tt-blue':   {{ bg: '#ddf4ff', fg: '#0550ae', bdr: '2px solid #0969da' }},
-                    'tt-done':   {{ bg: '#fbefff', fg: '#512a97', bdr: '1.5px solid #8250df' }},
-                    'tt-warn':   {{ bg: '#fff8c5', fg: '#7d4e00', bdr: '1.5px solid #bf8700' }},
-                    'tt-banned': {{ bg: '#eaeef2', fg: '#424a53', bdr: '1.5px solid #6e7781' }},
-                    'tt-empty':  {{ bg: '#f8fafc', fg: '#475569', bdr: '1.5px dashed #94a3b8' }}
-                }};
-                Object.entries(cardPalette).forEach(([cls, pal]) => {{
-                    doc.querySelectorAll('div[role="dialog"] .' + cls + ', div[data-testid="stDialog"] .' + cls).forEach(card => {{
-                        card.style.setProperty('background-color', pal.bg, 'important');
-                        card.style.setProperty('border', pal.bdr, 'important');
-                        card.style.setProperty('color', pal.fg, 'important');
-                        card.querySelectorAll('*').forEach(ch => {{
-                            ch.style.setProperty('background-color', 'transparent', 'important');
-                            ch.style.setProperty('color', pal.fg, 'important');
-                            ch.style.setProperty('-webkit-text-fill-color', pal.fg, 'important');
-                        }});
-                    }});
-                }});
-                doc.querySelectorAll('div[role="dialog"] .noon-divider, div[data-testid="stDialog"] .noon-divider').forEach(el => {{
-                    el.style.setProperty('background-color', '#1f2328', 'important');
-                    el.style.setProperty('color', '#ffffff', 'important');
-                    el.style.setProperty('-webkit-text-fill-color', '#ffffff', 'important');
-                }});
-                // 彈窗內的警告框 (st.error/warning/success/info) 強制深黑字
-                doc.querySelectorAll('div[role="dialog"] div[data-testid="stAlert"] *').forEach(el => {{
-                    el.style.setProperty('color', '#111827', 'important');
-                    el.style.setProperty('-webkit-text-fill-color', '#111827', 'important');
-                }});
-            }}
-            paintDialog();
-            setTimeout(paintDialog, 60);
-            setTimeout(paintDialog, 200);
-        }})();
-        </script>
-        """,
-        height=0,
     )
 
 
@@ -2718,7 +2495,7 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
         st.session_state[mode_key] = "調課"
 
     st.markdown("<div class='swap-mode-banner'>👇 請先選擇處理方式（必選）：</div>", unsafe_allow_html=True)
-    m_col1, m_col2 = st.columns(2)
+    m_col1, m_col2, m_col3 = st.columns([2, 2, 1])
     with m_col1:
         if st.button(
             "🔄 調課（與同班其他老師對調）",
@@ -2735,6 +2512,14 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
             key=f"{mode_key}_sub",
         ):
             st.session_state[mode_key] = "代課"
+    with m_col3:
+        if st.button(
+            "✖️ 退出",
+            use_container_width=True,
+            key=f"{mode_key}_exit_top",
+        ):
+            st.session_state.selected_orig_lbl = "請選擇"
+            st.rerun()
 
     if st.session_state[mode_key] == "調課":
         dc1, dc2 = st.columns([1.6, 2.4])
@@ -3006,6 +2791,17 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
                 })
                 st.rerun()
 
+
+    st.divider()
+    _, exit_col, _ = st.columns([1.5, 1.5, 1.5])
+    with exit_col:
+        if st.button(
+            "✖️ 取消並退出視窗",
+            key=f"dlg_exit_{orig_class}_{orig_day}_{orig_period}",
+            use_container_width=True,
+        ):
+            st.session_state.selected_orig_lbl = "請選擇"
+            st.rerun()
 
 @st.dialog("📩 是否通知被調課老師？")
 def show_download_confirm_dialog(
