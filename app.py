@@ -1040,12 +1040,13 @@ FONT_CSS_MAP = {
     "新細明體": '"PMingLiU", "新細明體", serif',
 }
 
-# ---------- 動態主題配色 ----------
+# ---------- 動態主題配色（徹底修正深色模式與彈窗下拉選單文字消失） ----------
 if is_dark:
     bg_app = "#0f172a"
     bg_sidebar = "#1e293b"
     bg_surface = "#1e293b"
     bg_surface_alt = "#0f172a"
+    bg_hover = "#334155"
     text_main = "#f8fafc"
     text_muted = "#cbd5e1"
     border_col = "#475569"
@@ -1062,30 +1063,12 @@ if is_dark:
     footer_warn_bg = "#33270d"
     footer_warn_border = "#f59e0b"
     footer_warn_text = "#fef3c7"
-    alert_css = """
-    div[data-testid="stAlert"],
-    div[data-testid="stNotification"] {
-        background-color: #1e293b !important;
-        border: 1.5px solid #475569 !important;
-        color: #f8fafc !important;
-    }
-    div[data-testid="stAlert"] p,
-    div[data-testid="stAlert"] li,
-    div[data-testid="stAlert"] span,
-    div[data-testid="stAlert"] strong,
-    div[data-testid="stAlert"] div {
-        color: #f8fafc !important;
-    }
-    div[data-testid="stAlert"] code {
-        background-color: #0f172a !important;
-        color: #38bdf8 !important;
-    }
-    """
 else:
     bg_app = "#f8fafc"
     bg_sidebar = "#f1f5f9"
     bg_surface = "#ffffff"
     bg_surface_alt = "#fafbfc"
+    bg_hover = "#e2e8f0"
     text_main = "#1f2328"
     text_muted = "#57606a"
     border_col = "#d0d7de"
@@ -1102,47 +1085,56 @@ else:
     footer_warn_bg = "#fff8c5"
     footer_warn_border = "#bf8700"
     footer_warn_text = "#7d4e00"
-    alert_css = ""
 
 st.markdown(
     f"""
     <style>
+    /* ===== 1. 全域背景與主文字 ===== */
     .stApp {{
         background-color: {bg_app} !important;
         color: {text_main} !important;
     }}
-    section[data-testid="stSidebar"] {{
+    section[data-testid="stSidebar"],
+    section[data-testid="stSidebar"] > div {{
         background-color: {bg_sidebar} !important;
         color: {text_main} !important;
-    }}
-    /* 彈出視窗（st.dialog / modal）全面套用主題背景與文字色 */
-    div[data-testid="stDialog"] div[role="dialog"],
-    div[data-baseweb="modal"] > div > div,
-    div[role="dialog"] {{
-        background-color: {dialog_bg} !important;
-        color: {text_main} !important;
-        border: 1.5px solid {border_col} !important;
-    }}
-    div[data-testid="stDialog"] div[role="dialog"] * {{
-        color: {text_main} !important;
-    }}
-    div[data-testid="stDialog"] button[aria-label="Close"] svg {{
-        fill: {text_main} !important;
     }}
     html, body, [class*="css"] {{
         font-family: {FONT_CSS_MAP[font_choice]} !important;
         font-size: {font_size}px !important;
     }}
-    /* 全面強制高對比文字顏色 */
+
+    /* ===== 2. 彈跳視窗 (st.dialog / modal) 背景與一般文字 ===== */
+    div[data-testid="stDialog"] div[role="dialog"],
+    div[data-baseweb="modal"] div[role="dialog"],
+    div[role="dialog"] {{
+        background-color: {dialog_bg} !important;
+        color: {text_main} !important;
+        border: 1.5px solid {border_col} !important;
+    }}
+    div[data-testid="stDialog"] h1,
+    div[data-testid="stDialog"] h2,
+    div[data-testid="stDialog"] h3,
+    div[data-testid="stDialog"] h4,
+    div[data-testid="stDialog"] h5,
+    div[data-testid="stDialog"] p,
+    div[data-testid="stDialog"] label,
+    div[data-testid="stDialog"] small,
+    div[data-testid="stDialog"] div[data-testid="stCaptionContainer"] * {{
+        color: {text_main} !important;
+    }}
+    div[data-testid="stDialog"] button[aria-label="Close"] svg {{
+        fill: {text_main} !important;
+        color: {text_main} !important;
+    }}
+
+    /* ===== 3. 一般文字（主頁面 & 側邊欄） ===== */
     .stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp h5, .stApp h6,
     .stApp p, .stApp label, .stApp li, .stApp strong, .stApp b, .stApp em,
-    .stApp div[data-testid="stMarkdownContainer"] *,
     .stApp div[data-testid="stCaptionContainer"] *,
     .stApp div[data-testid="stRadio"] label *,
     .stApp div[data-testid="stCheckbox"] label *,
     .stApp div[data-testid="stToggle"] label *,
-    .stApp div[data-testid="stExpander"] summary,
-    .stApp div[data-testid="stExpander"] summary *,
     .stApp div[data-testid="stFileUploader"] label *,
     .stApp div[data-testid="stFileUploader"] section *,
     section[data-testid="stSidebar"] h1,
@@ -1151,13 +1143,11 @@ st.markdown(
     section[data-testid="stSidebar"] label,
     section[data-testid="stSidebar"] p,
     section[data-testid="stSidebar"] span,
-    section[data-testid="stSidebar"] strong,
-    section[data-testid="stSidebar"] div[data-testid="stMarkdownContainer"] *,
-    section[data-testid="stSidebar"] div[data-testid="stExpander"] summary,
-    section[data-testid="stSidebar"] div[data-testid="stExpander"] summary * {{
+    section[data-testid="stSidebar"] strong {{
         color: {text_main} !important;
     }}
-    /* Expander 標題底色 */
+
+    /* ===== 4. Expander 折疊標題 ===== */
     details[data-testid="stExpander"] > summary,
     div[data-testid="stExpander"] > details > summary {{
         background-color: {bg_surface} !important;
@@ -1165,31 +1155,60 @@ st.markdown(
         border: 1px solid {border_col} !important;
         border-radius: 8px !important;
     }}
-    /* 輸入框、文字區、下拉選單（含科別篩選）與彈出選項清單 */
+    details[data-testid="stExpander"] > summary *,
+    div[data-testid="stExpander"] > details > summary * {{
+        color: {text_main} !important;
+    }}
+
+    /* ===== 5. 所有輸入框 & 下拉選單（含彈窗內的「選擇教師」）===== */
     div[data-testid="stTextInput"] input,
     div[data-testid="stTextArea"] textarea,
     div[data-testid="stDateInput"] input,
+    div[data-baseweb="input"],
+    div[data-baseweb="input"] input {{
+        background-color: {bg_surface} !important;
+        color: {text_main} !important;
+        -webkit-text-fill-color: {text_main} !important;
+        border-color: {border_col} !important;
+    }}
     div[data-baseweb="select"],
     div[data-baseweb="select"] > div,
     div[data-baseweb="select"] > div > div,
     div[data-baseweb="select"] input,
     div[data-baseweb="select"] span,
-    div[data-baseweb="select"] div,
-    div[data-baseweb="popover"],
-    div[data-baseweb="popover"] ul,
-    div[data-baseweb="popover"] li,
-    div[data-baseweb="popover"] li *,
-    div[role="listbox"],
-    div[role="listbox"] li,
-    div[role="listbox"] li * {{
+    div[data-baseweb="select"] div {{
         background-color: {bg_surface} !important;
         color: {text_main} !important;
+        -webkit-text-fill-color: {text_main} !important;
         border-color: {border_col} !important;
     }}
     div[data-baseweb="select"] svg {{
         fill: {text_main} !important;
+        color: {text_main} !important;
     }}
-    /* 一般按鈕高對比 */
+    /* 展開後的下拉清單（渲染在 body 外層） */
+    div[data-baseweb="popover"],
+    div[data-baseweb="popover"] > div,
+    div[data-baseweb="menu"],
+    ul[role="listbox"],
+    div[role="listbox"],
+    ul[role="listbox"] li,
+    div[role="listbox"] li,
+    li[role="option"],
+    li[role="option"] * {{
+        background-color: {bg_surface} !important;
+        color: {text_main} !important;
+        -webkit-text-fill-color: {text_main} !important;
+    }}
+    li[role="option"]:hover,
+    li[role="option"]:hover *,
+    li[role="option"][aria-selected="true"],
+    li[role="option"][aria-selected="true"] * {{
+        background-color: {bg_hover} !important;
+        color: {text_main} !important;
+    }}
+
+    /* ===== 6. 按鈕與檔案上傳框 ===== */
     button[data-testid="baseButton-secondary"],
     button[kind="secondary"],
     div[data-testid="stFormSubmitButton"] button {{
@@ -1197,14 +1216,40 @@ st.markdown(
         color: {btn_text} !important;
         border: 1px solid {border_col} !important;
     }}
-    /* 上傳檔案拖曳框 */
+    button[data-testid="baseButton-secondary"] *,
+    button[kind="secondary"] *,
+    div[data-testid="stFormSubmitButton"] button * {{
+        color: {btn_text} !important;
+    }}
+    button[data-testid="baseButton-primary"],
+    button[kind="primary"] {{
+        background-color: #0969da !important;
+        border-color: #0969da !important;
+        color: #ffffff !important;
+    }}
+    button[data-testid="baseButton-primary"] *,
+    button[kind="primary"] * {{
+        color: #ffffff !important;
+    }}
     div[data-testid="stFileUploaderDropzone"] {{
         background-color: {bg_surface} !important;
         border: 1.5px dashed {border_col} !important;
         color: {text_main} !important;
     }}
-    {alert_css}
-    /* 淺色狀態卡片強制深色字 */
+
+    /* ===== 7. st.success / st.info / st.warning / st.error 深色模式高對比 ===== */
+    div[data-testid="stAlert"],
+    div[data-testid="stNotification"] {{
+        background-color: {bg_surface} !important;
+        border: 1.5px solid {border_col} !important;
+        color: {text_main} !important;
+    }}
+    div[data-testid="stAlert"] *,
+    div[data-testid="stNotification"] * {{
+        color: {text_main} !important;
+    }}
+
+    /* ===== 8. 狀態色塊卡片（固定淺色底 → 強制深色字，絕不被覆蓋） ===== */
     .tt-green, .tt-green * {{ color: #116329 !important; }}
     .tt-red, .tt-red * {{ color: #82071e !important; }}
     .tt-blue, .tt-blue * {{ color: #0550ae !important; }}
@@ -1214,6 +1259,16 @@ st.markdown(
     .hero-banner, .hero-banner *,
     .adm-header-box, .adm-header-box * {{ color: #ffffff !important; }}
 
+    /* ===== 9. 調課 / 代課 醒目切換按鈕樣式 ===== */
+    .swap-mode-banner {{
+        font-size: 1.08em;
+        font-weight: 800;
+        color: {text_main} !important;
+        margin: 10px 0 8px 0;
+        letter-spacing: 0.5px;
+    }}
+
+    /* ===== 10. 版面與其他元件 ===== */
     .block-container {{
         padding-top: 1.5rem !important;
         padding-bottom: 2rem !important;
@@ -2202,14 +2257,30 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
         + (f" ｜ 科別：**{orig_dept}**" if orig_dept else "")
     )
 
-    action_mode = st.radio(
-        "請選擇要處理的方式：",
-        ["🔄 調課（與同班其他老師對調）", "🙋 代課（直接選老師幫忙代課）"],
-        horizontal=True,
-        key=f"dlg_mode_{orig_class}_{orig_day}_{orig_period}",
-    )
+    mode_key = f"dlg_mode_btn_{orig_class}_{orig_day}_{orig_period}"
+    if mode_key not in st.session_state:
+        st.session_state[mode_key] = "調課"
 
-    if "調課" in action_mode:
+    st.markdown("<div class='swap-mode-banner'>👇 請先選擇處理方式（必選）：</div>", unsafe_allow_html=True)
+    m_col1, m_col2 = st.columns(2)
+    with m_col1:
+        if st.button(
+            "🔄 調課（與同班其他老師對調）",
+            type="primary" if st.session_state[mode_key] == "調課" else "secondary",
+            use_container_width=True,
+            key=f"{mode_key}_swap",
+        ):
+            st.session_state[mode_key] = "調課"
+    with m_col2:
+        if st.button(
+            "🙋 代課（直接選老師幫忙代課）",
+            type="primary" if st.session_state[mode_key] == "代課" else "secondary",
+            use_container_width=True,
+            key=f"{mode_key}_sub",
+        ):
+            st.session_state[mode_key] = "代課"
+
+    if st.session_state[mode_key] == "調課":
         dc1, dc2 = st.columns([1.6, 2.4])
         with dc1:
             dlg_tgt_week = st.date_input(
