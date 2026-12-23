@@ -87,6 +87,74 @@ def apply_dialog_theme_force():
     dbdr = "#475569" if is_d else "#cbd5e1"
     scheme = "dark" if is_d else "light"
 
+    # 直接把強制 CSS 注入 parent.document.head，確保跨 iframe / stDialog / <dialog> / ::placeholder 100% 生效
+    _force_css = f"""
+        div[role="dialog"], div[data-testid="stDialog"], div[data-testid="stModal"], dialog,
+        div[role="dialog"] > div, div[data-testid="stDialog"] > div, div[data-testid="stModal"] > div, dialog > div,
+        div[role="dialog"] section, div[data-testid="stDialog"] section, div[data-testid="stModal"] section,
+        div[role="dialog"] main, div[data-testid="stDialog"] main, div[data-testid="stModal"] main {{
+            color-scheme: {scheme} !important;
+            background-color: {dbg} !important;
+            color: {dtxt} !important;
+        }}
+        div[role="dialog"] h1, div[role="dialog"] h2, div[role="dialog"] h3, div[role="dialog"] h4, div[role="dialog"] h5,
+        div[role="dialog"] p, div[role="dialog"] span, div[role="dialog"] label, div[role="dialog"] small, div[role="dialog"] strong, div[role="dialog"] b,
+        div[data-testid="stDialog"] h1, div[data-testid="stDialog"] h2, div[data-testid="stDialog"] h3, div[data-testid="stDialog"] h4, div[data-testid="stDialog"] h5,
+        div[data-testid="stDialog"] p, div[data-testid="stDialog"] span, div[data-testid="stDialog"] label, div[data-testid="stDialog"] small, div[data-testid="stDialog"] strong, div[data-testid="stDialog"] b,
+        div[data-testid="stModal"] p, div[data-testid="stModal"] span, div[data-testid="stModal"] label, div[data-testid="stModal"] div,
+        dialog p, dialog span, dialog label, dialog strong, dialog b,
+        div[role="dialog"] div[data-testid="stCheckbox"] label *,
+        div[data-testid="stDialog"] div[data-testid="stCheckbox"] label *,
+        div[role="dialog"] div[data-testid="stWidgetLabel"] *,
+        div[data-testid="stDialog"] div[data-testid="stWidgetLabel"] *,
+        div[role="dialog"] div[data-testid="stCaptionContainer"] *,
+        div[data-testid="stDialog"] div[data-testid="stCaptionContainer"] *,
+        div[role="dialog"] div[data-testid="stMarkdownContainer"] *,
+        div[data-testid="stDialog"] div[data-testid="stMarkdownContainer"] * {{
+            color: {dtxt} !important;
+            -webkit-text-fill-color: {dtxt} !important;
+        }}
+        div[role="dialog"] input, div[data-testid="stDialog"] input, dialog input,
+        div[role="dialog"] textarea, div[data-testid="stDialog"] textarea, dialog textarea,
+        div[role="dialog"] div[data-baseweb="input"], div[data-testid="stDialog"] div[data-baseweb="input"],
+        div[role="dialog"] div[data-baseweb="base-input"], div[data-testid="stDialog"] div[data-baseweb="base-input"],
+        div[role="dialog"] div[data-baseweb="select"] > div, div[data-testid="stDialog"] div[data-baseweb="select"] > div,
+        div[role="dialog"] div[data-baseweb="select"] span, div[data-testid="stDialog"] div[data-baseweb="select"] span {{
+            background-color: {dsurf} !important;
+            color: {dtxt} !important;
+            -webkit-text-fill-color: {dtxt} !important;
+            border-color: {dbdr} !important;
+        }}
+        div[role="dialog"] input::placeholder, div[data-testid="stDialog"] input::placeholder, dialog input::placeholder,
+        div[role="dialog"] textarea::placeholder, div[data-testid="stDialog"] textarea::placeholder {{
+            color: {dplaceholder} !important;
+            -webkit-text-fill-color: {dplaceholder} !important;
+            opacity: 1 !important;
+        }}
+        div[role="dialog"] div[data-testid="stAlert"] *, div[data-testid="stDialog"] div[data-testid="stAlert"] * {{
+            color: #111827 !important;
+            -webkit-text-fill-color: #111827 !important;
+        }}
+    """
+    components.html(
+        f"""
+        <script>
+        (function() {{
+            try {{
+                const doc = window.parent.document;
+                const old = doc.getElementById('djsh-dialog-force-style');
+                if (old) old.remove();
+                const style = doc.createElement('style');
+                style.id = 'djsh-dialog-force-style';
+                style.textContent = {repr(_force_css)};
+                doc.head.appendChild(style);
+            }} catch (e) {{}}
+        }})();
+        </script>
+        """,
+        height=0,
+    )
+
     st.markdown(
         f"""
         <style>
