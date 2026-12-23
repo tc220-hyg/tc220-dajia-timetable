@@ -1124,34 +1124,64 @@ st.markdown(
         font-size: {font_size}px !important;
     }}
 
-    /* ===== 2. 彈跳視窗 (st.dialog / modal) 每一層容器全面同步主題背景與文字 ===== */
-    div[data-testid="stDialog"] div[role="dialog"],
-    div[data-testid="stDialog"] div[role="dialog"] > div,
-    div[data-baseweb="modal"] div[role="dialog"],
-    div[data-baseweb="modal"] div[role="dialog"] > div,
-    div[data-baseweb="modal"] > div > div,
-    div[role="dialog"] {{
+    /* ===== 2. 彈跳視窗 (st.dialog) 全層級強制深/淺色 ===== */
+    div[role="dialog"],
+    div[role="dialog"] > div,
+    div[role="dialog"] > div > div,
+    div[role="dialog"] div[data-testid="stVerticalBlock"],
+    div[role="dialog"] div[data-testid="stHorizontalBlock"],
+    div[role="dialog"] div[data-testid="stElementContainer"],
+    div[role="dialog"] div[data-testid="stMarkdown"],
+    div[role="dialog"] div[data-testid="stMarkdownContainer"],
+    div[data-testid="stModal"],
+    div[data-testid="stModal"] > div,
+    div[data-testid="stDialog"] > div {{
         background-color: {dialog_bg} !important;
         color: {text_main} !important;
+    }}
+    div[role="dialog"] h1,
+    div[role="dialog"] h2,
+    div[role="dialog"] h3,
+    div[role="dialog"] h4,
+    div[role="dialog"] h5,
+    div[role="dialog"] p,
+    div[role="dialog"] span,
+    div[role="dialog"] label,
+    div[role="dialog"] small,
+    div[role="dialog"] strong,
+    div[role="dialog"] b,
+    div[role="dialog"] div[data-testid="stCaptionContainer"] *,
+    div[role="dialog"] div[data-testid="stCheckbox"] label *,
+    div[role="dialog"] div[data-testid="stRadio"] label *,
+    div[role="dialog"] div[data-testid="stWidgetLabel"] *,
+    div[role="dialog"] div[data-testid="stMarkdownContainer"] * {{
+        color: {text_main} !important;
+    }}
+    div[role="dialog"] button[aria-label="Close"],
+    div[role="dialog"] button[aria-label="Close"] svg {{
+        color: {text_main} !important;
+        fill: {text_main} !important;
+        background: transparent !important;
+    }}
+    /* 彈窗內的輸入框與下拉選單 */
+    div[role="dialog"] input,
+    div[role="dialog"] textarea,
+    div[role="dialog"] div[data-baseweb="input"],
+    div[role="dialog"] div[data-baseweb="base-input"],
+    div[role="dialog"] div[data-baseweb="select"],
+    div[role="dialog"] div[data-baseweb="select"] > div {{
+        background-color: {bg_surface} !important;
+        color: {text_main} !important;
+        -webkit-text-fill-color: {text_main} !important;
         border-color: {border_col} !important;
     }}
-    div[data-testid="stDialog"] h1,
-    div[data-testid="stDialog"] h2,
-    div[data-testid="stDialog"] h3,
-    div[data-testid="stDialog"] h4,
-    div[data-testid="stDialog"] h5,
-    div[data-testid="stDialog"] p,
-    div[data-testid="stDialog"] label,
-    div[data-testid="stDialog"] small,
-    div[data-testid="stDialog"] div[data-testid="stCaptionContainer"] *,
-    div[data-testid="stDialog"] div[data-testid="stCheckbox"] label *,
-    div[data-testid="stDialog"] div[data-testid="stRadio"] label * {{
-        color: {text_main} !important;
-    }}
-    div[data-testid="stDialog"] button[aria-label="Close"] svg {{
-        fill: {text_main} !important;
-        color: {text_main} !important;
-    }}
+    /* 彈窗裡面的 6 種狀態色塊卡片維持固定深色字 */
+    div[role="dialog"] .tt-green, div[role="dialog"] .tt-green * {{ background-color: #dafbe1 !important; color: #116329 !important; }}
+    div[role="dialog"] .tt-red, div[role="dialog"] .tt-red * {{ background-color: #ffebe9 !important; color: #82071e !important; }}
+    div[role="dialog"] .tt-blue, div[role="dialog"] .tt-blue * {{ background-color: #ddf4ff !important; color: #0550ae !important; }}
+    div[role="dialog"] .tt-done, div[role="dialog"] .tt-done * {{ background-color: #fbefff !important; color: #512a97 !important; }}
+    div[role="dialog"] .tt-warn, div[role="dialog"] .tt-warn * {{ background-color: #fff8c5 !important; color: #7d4e00 !important; }}
+    div[role="dialog"] .tt-banned, div[role="dialog"] .tt-banned * {{ background-color: #eaeef2 !important; color: #424a53 !important; }}
 
     /* ===== 3. 一般文字（主頁面 & 側邊欄） ===== */
     .stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp h5, .stApp h6,
@@ -2252,6 +2282,50 @@ def render_noon_line():
 
 @st.dialog("🔄 選擇對調／代課方式", width="large")
 def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
+    _is_d = "深色" in st.session_state.get("theme_mode", "淺色")
+    _dbg = "#0f172a" if _is_d else "#ffffff"
+    _dsurf = "#1e293b" if _is_d else "#ffffff"
+    _dtxt = "#f8fafc" if _is_d else "#1f2328"
+    _dbdr = "#475569" if _is_d else "#d0d7de"
+    st.markdown(
+        f"""
+        <style>
+        div[role="dialog"],
+        div[role="dialog"] > div,
+        div[role="dialog"] > div > div,
+        div[role="dialog"] div[data-testid="stVerticalBlock"],
+        div[role="dialog"] div[data-testid="stHorizontalBlock"],
+        div[role="dialog"] div[data-testid="stElementContainer"],
+        div[role="dialog"] div[data-testid="stMarkdown"],
+        div[role="dialog"] div[data-testid="stMarkdownContainer"] {{
+            background-color: {_dbg} !important;
+            color: {_dtxt} !important;
+        }}
+        div[role="dialog"] p,
+        div[role="dialog"] label,
+        div[role="dialog"] span,
+        div[role="dialog"] h1, div[role="dialog"] h2, div[role="dialog"] h3, div[role="dialog"] h4,
+        div[role="dialog"] div[data-testid="stCaptionContainer"] *,
+        div[role="dialog"] div[data-testid="stCheckbox"] label *,
+        div[role="dialog"] div[data-testid="stWidgetLabel"] * {{
+            color: {_dtxt} !important;
+        }}
+        div[role="dialog"] input,
+        div[role="dialog"] textarea,
+        div[role="dialog"] div[data-baseweb="input"],
+        div[role="dialog"] div[data-baseweb="base-input"],
+        div[role="dialog"] div[data-baseweb="select"],
+        div[role="dialog"] div[data-baseweb="select"] > div {{
+            background-color: {_dsurf} !important;
+            color: {_dtxt} !important;
+            -webkit-text-fill-color: {_dtxt} !important;
+            border-color: {_dbdr} !important;
+        }}
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
     orig_day = orig_row["星期"]
     orig_period = orig_row["節次"]
     orig_class = orig_row["班級名稱"]
@@ -3477,25 +3551,3 @@ with st.expander("💬 意見回饋／使用遇到問題？點此留言給我"):
         if fb_submit:
             if not fb_msg.strip():
                 st.warning("⚠️ 請先輸入您的意見或問題描述再送出。")
-            else:
-                try:
-                    submit_feedback(fb_user, fb_cat, fb_msg)
-                    st.success("✅ 感謝您的回饋！留言已送出，我會盡快查看並處理。")
-                except Exception as e:
-                    st.error(f"❌ 送出失敗：{e}")
-
-# ---------- 頁面底部警語與創作者聯絡資訊 ----------
-st.markdown(
-    """
-    <div class='footer-warning'>
-        ⚠️ 調代課僅供參考，正式課務與規定仍依教學組為準。<br>
-        <span style='font-size:0.92em;font-weight:500;'>
-            💡 本系統由衛生組基於資訊興趣開發，方便同仁輔助使用，非教學組官方系統。
-        </span>
-    </div>
-    <div class='footer-credit'>
-        創作者：<strong>余鼎元</strong> ｜ 有問題可以跟我聯絡：<a href='mailto:t1112@djsh.tc.edu.tw'>t1112@djsh.tc.edu.tw</a>
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
