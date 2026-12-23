@@ -33,6 +33,7 @@ LOG_HEADERS = [
     "時間", "動作", "教師姓名", "假別", "節數",
     "起日", "迄日", "調代課明細", "來源IP", "裝置/瀏覽器資訊",
 ]
+ACCOUNT_HEADERS = ["帳號", "密碼", "姓名", "角色", "建立時間"]
 # ====================================
 
 PERIODS = [
@@ -231,8 +232,26 @@ def load_download_logs():
 
 @st.cache_data(ttl=15)
 def load_hr_accounts():
+    """安全讀取『人事帳號』，自動相容標題列有空格或無標題列的情況。"""
     ws = get_gsheet_workbook().worksheet(ACCOUNT_SHEET_NAME)
-    return ws.get_all_records()
+    all_rows = ws.get_all_values()
+    if not all_rows:
+        return []
+    first_row = [c.strip() for c in all_rows[0]]
+    if "帳號" in first_row and "密碼" in first_row:
+        headers = first_row
+        data_rows = all_rows[1:]
+    else:
+        headers = ACCOUNT_HEADERS
+        data_rows = all_rows
+
+    records = []
+    for r in data_rows:
+        if not any(cell.strip() for cell in r):
+            continue
+        padded = r + [""] * max(0, len(headers) - len(r))
+        records.append({headers[i]: padded[i].strip() for i in range(len(headers))})
+    return records
 
 
 def upsert_user_password(
@@ -420,6 +439,7 @@ with st.sidebar:
                 else:
                     matched = []
                     user_exists_in_sheet = False
+                    sheet_err = None
                     try:
                         accs = load_hr_accounts()
                         in_hash = hash_password(p)
@@ -429,23 +449,29 @@ with st.sidebar:
                                 stored_p = str(r.get("密碼", "")).strip()
                                 if stored_p in (p, in_hash):
                                     matched.append(r)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        sheet_err = str(e)
 
-                    if matched:
+                    if sheet_err:
+                        st.error(f"讀取『{ACCOUNT_SHEET_NAME}』失敗：{sheet_err}")
+                    elif matched:
                         st.session_state.auth_user = u
                         st.session_state.auth_role = str(
                             matched[0].get("角色", "人事")
-                        ).strip()
+                        ).strip() or "人事"
                         st.rerun()
-                    elif not user_exists_in_sheet and "教師代碼" in df_total.columns:
+                    elif user_exists_in_sheet:
+                        st.error(f"找到帳號「{u}」，但密碼不符，請確認密碼。")
+                    elif "教師代碼" in df_total.columns:
                         t_match = df_total[df_total["教師代碼"].str.strip() == u]
                         if len(t_match) > 0 and p == u:
                             st.session_state.auth_user = u
                             st.session_state.auth_role = "教師"
                             st.rerun()
+                        elif len(t_match) > 0:
+                            st.error("教師密碼錯誤（預設密碼與職編相同）。")
                         else:
-                            st.error("職編或密碼錯誤")
+                            st.error(f"查無帳號「{u}」（在『{ACCOUNT_SHEET_NAME}』與主課表『教師代碼』皆無此帳號）。")
                     else:
                         st.error("帳號或密碼錯誤")
 
