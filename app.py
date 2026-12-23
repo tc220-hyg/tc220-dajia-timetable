@@ -77,6 +77,160 @@ PERIOD_SHORT = {
 TW_TZ = timezone(timedelta(hours=8))
 
 
+# ---------- 彈窗深/淺色雙重強制同步（CSS + JS） ----------
+def apply_dialog_theme_force():
+    is_d = "深色" in st.session_state.get("theme_mode", "淺色")
+    dbg = "#0f172a" if is_d else "#ffffff"
+    dsurf = "#1e293b" if is_d else "#f8fafc"
+    dtxt = "#ffffff" if is_d else "#111827"
+    dplaceholder = "#cbd5e1" if is_d else "#64748b"
+    dbdr = "#475569" if is_d else "#cbd5e1"
+    scheme = "dark" if is_d else "light"
+
+    st.markdown(
+        f"""
+        <style>
+        div[role="dialog"],
+        div[role="dialog"] > div,
+        div[role="dialog"] > div > div,
+        div[role="dialog"] section,
+        div[role="dialog"] header,
+        div[role="dialog"] main,
+        div[role="dialog"] div[data-testid="stVerticalBlock"],
+        div[role="dialog"] div[data-testid="stHorizontalBlock"],
+        div[role="dialog"] div[data-testid="stElementContainer"],
+        div[role="dialog"] div[data-testid="stMarkdown"],
+        div[role="dialog"] div[data-testid="stMarkdownContainer"],
+        div[data-testid="stDialog"],
+        div[data-testid="stDialog"] > div,
+        div[data-testid="stDialog"] > div > div,
+        div[data-testid="stModal"],
+        div[data-testid="stModal"] > div,
+        div[data-baseweb="modal"],
+        div[data-baseweb="modal"] > div {{
+            color-scheme: {scheme} !important;
+            background-color: {dbg} !important;
+            color: {dtxt} !important;
+        }}
+        /* 彈窗一般文字（標題、班級、代課時段、勾選框、搜尋框標籤、下拉標籤） */
+        div[role="dialog"] h1,
+        div[role="dialog"] h2,
+        div[role="dialog"] h3,
+        div[role="dialog"] h4,
+        div[role="dialog"] h5,
+        div[role="dialog"] p,
+        div[role="dialog"] span,
+        div[role="dialog"] label,
+        div[role="dialog"] small,
+        div[role="dialog"] strong,
+        div[role="dialog"] b,
+        div[role="dialog"] div[data-testid="stCaptionContainer"] *,
+        div[role="dialog"] div[data-testid="stCheckbox"] label *,
+        div[role="dialog"] div[data-testid="stRadio"] label *,
+        div[role="dialog"] div[data-testid="stWidgetLabel"] *,
+        div[role="dialog"] div[data-testid="stMarkdownContainer"] * {{
+            color: {dtxt} !important;
+        }}
+        /* 彈窗輸入框與下拉選單 */
+        div[role="dialog"] input,
+        div[role="dialog"] textarea,
+        div[role="dialog"] div[data-baseweb="input"],
+        div[role="dialog"] div[data-baseweb="base-input"],
+        div[role="dialog"] div[data-baseweb="select"],
+        div[role="dialog"] div[data-baseweb="select"] > div,
+        div[role="dialog"] div[data-baseweb="select"] span,
+        div[role="dialog"] div[data-baseweb="select"] input {{
+            background-color: {dsurf} !important;
+            color: {dtxt} !important;
+            -webkit-text-fill-color: {dtxt} !important;
+            border-color: {dbdr} !important;
+        }}
+        div[role="dialog"] input::placeholder,
+        div[role="dialog"] textarea::placeholder {{
+            color: {dplaceholder} !important;
+            -webkit-text-fill-color: {dplaceholder} !important;
+        }}
+        div[role="dialog"] button[aria-label="Close"],
+        div[role="dialog"] button[aria-label="Close"] svg {{
+            color: {dtxt} !important;
+            fill: {dtxt} !important;
+            background: transparent !important;
+        }}
+        /* 彈窗內提示框 (st.error / st.warning / st.success / st.info)：固定高對比淺底 + 純黑字 */
+        div[role="dialog"] div[data-testid="stAlert"],
+        div[role="dialog"] div[data-testid="stNotification"] {{
+            background-color: #ffffff !important;
+            border-radius: 8px !important;
+        }}
+        div[role="dialog"] div[data-testid="stAlert"] p,
+        div[role="dialog"] div[data-testid="stAlert"] span,
+        div[role="dialog"] div[data-testid="stAlert"] strong,
+        div[role="dialog"] div[data-testid="stAlert"] b,
+        div[role="dialog"] div[data-testid="stAlert"] div,
+        div[role="dialog"] div[data-testid="stAlert"] li {{
+            color: #111827 !important;
+            -webkit-text-fill-color: #111827 !important;
+        }}
+        /* 彈窗內的 6 種狀態色塊卡片固定高對比深色字 */
+        div[role="dialog"] .tt-green, div[role="dialog"] .tt-green * {{ background-color: #dafbe1 !important; color: #116329 !important; }}
+        div[role="dialog"] .tt-red, div[role="dialog"] .tt-red * {{ background-color: #ffebe9 !important; color: #82071e !important; }}
+        div[role="dialog"] .tt-blue, div[role="dialog"] .tt-blue * {{ background-color: #ddf4ff !important; color: #0550ae !important; }}
+        div[role="dialog"] .tt-done, div[role="dialog"] .tt-done * {{ background-color: #fbefff !important; color: #512a97 !important; }}
+        div[role="dialog"] .tt-warn, div[role="dialog"] .tt-warn * {{ background-color: #fff8c5 !important; color: #7d4e00 !important; }}
+        div[role="dialog"] .tt-banned, div[role="dialog"] .tt-banned * {{ background-color: #eaeef2 !important; color: #424a53 !important; }}
+        div[role="dialog"] .tt-empty, div[role="dialog"] .tt-empty * {{ background-color: {dsurf} !important; color: {'#e2e8f0' if is_d else '#475569'} !important; }}
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    components.html(
+        f"""
+        <script>
+        (function() {{
+            const DBG = "{dbg}";
+            const DSURF = "{dsurf}";
+            const DTXT = "{dtxt}";
+            const DBDR = "{dbdr}";
+            function paintDialog() {{
+                let doc = document;
+                try {{ doc = window.parent.document; }} catch (e) {{}}
+                const selectors = [
+                    'div[role="dialog"]',
+                    'div[data-testid="stDialog"] > div',
+                    'div[data-testid="stModal"] > div',
+                    'div[data-baseweb="modal"] > div',
+                    'dialog'
+                ];
+                selectors.forEach(sel => {{
+                    doc.querySelectorAll(sel).forEach(el => {{
+                        el.style.setProperty('background-color', DBG, 'important');
+                        el.style.setProperty('color', DTXT, 'important');
+                        el.style.setProperty('border', '1px solid ' + DBDR, 'important');
+                    }});
+                }});
+                doc.querySelectorAll('div[role="dialog"] input, div[role="dialog"] div[data-baseweb="select"] > div').forEach(el => {{
+                    el.style.setProperty('background-color', DSURF, 'important');
+                    el.style.setProperty('color', DTXT, 'important');
+                    el.style.setProperty('-webkit-text-fill-color', DTXT, 'important');
+                    el.style.setProperty('border-color', DBDR, 'important');
+                }});
+                // 彈窗內的警告框 (st.error/warning/success/info) 強制深黑字
+                doc.querySelectorAll('div[role="dialog"] div[data-testid="stAlert"] *').forEach(el => {{
+                    el.style.setProperty('color', '#111827', 'important');
+                    el.style.setProperty('-webkit-text-fill-color', '#111827', 'important');
+                }});
+            }}
+            paintDialog();
+            setTimeout(paintDialog, 60);
+            setTimeout(paintDialog, 200);
+        }})();
+        </script>
+        """,
+        height=0,
+    )
+
+
 # ---------- 密碼雜湊與裝置解析輔助函數 ----------
 def hash_password(raw_pwd: str) -> str:
     return hashlib.sha256(f"djsh_salt_{raw_pwd.strip()}".encode("utf-8")).hexdigest()
@@ -1040,7 +1194,7 @@ FONT_CSS_MAP = {
     "新細明體": '"PMingLiU", "新細明體", serif',
 }
 
-# ---------- 動態主題配色（主畫面 + 彈跳視窗 + 下拉選單 + 代課區塊全面同步） ----------
+# ---------- 動態主題配色（主畫面 + 彈跳視窗 + 側邊欄登入框全面修正對比度） ----------
 if is_dark:
     bg_app = "#0f172a"
     bg_sidebar = "#1e293b"
@@ -1063,23 +1217,33 @@ if is_dark:
     footer_warn_bg = "#33270d"
     footer_warn_border = "#f59e0b"
     footer_warn_text = "#fef3c7"
+    color_scheme_css = "dark"
     alert_css = """
+    /* 深色模式：所有 st.alert（含側邊欄「已登入」與彈窗「衝堂警告」）統一為高對比淺底 + 純黑字，徹底杜絕白底白字 */
     div[data-testid="stAlert"],
-    div[data-testid="stNotification"] {
-        background-color: #1e293b !important;
-        border: 1.5px solid #475569 !important;
-        color: #f8fafc !important;
+    div[data-testid="stNotification"],
+    section[data-testid="stSidebar"] div[data-testid="stAlert"] {
+        background-color: #ffffff !important;
+        border: 1.5px solid #cbd5e1 !important;
+        color: #111827 !important;
     }
     div[data-testid="stAlert"] p,
     div[data-testid="stAlert"] li,
     div[data-testid="stAlert"] span,
     div[data-testid="stAlert"] strong,
-    div[data-testid="stAlert"] div {
-        color: #f8fafc !important;
+    div[data-testid="stAlert"] b,
+    div[data-testid="stAlert"] div,
+    section[data-testid="stSidebar"] div[data-testid="stAlert"] p,
+    section[data-testid="stSidebar"] div[data-testid="stAlert"] span,
+    section[data-testid="stSidebar"] div[data-testid="stAlert"] strong,
+    section[data-testid="stSidebar"] div[data-testid="stAlert"] b,
+    section[data-testid="stSidebar"] div[data-testid="stAlert"] div {
+        color: #111827 !important;
+        -webkit-text-fill-color: #111827 !important;
     }
     div[data-testid="stAlert"] code {
-        background-color: #0f172a !important;
-        color: #38bdf8 !important;
+        background-color: #f1f5f9 !important;
+        color: #0369a1 !important;
     }
     """
 else:
@@ -1088,29 +1252,39 @@ else:
     bg_surface = "#ffffff"
     bg_surface_alt = "#fafbfc"
     bg_hover = "#e2e8f0"
-    text_main = "#1f2328"
-    text_muted = "#57606a"
-    border_col = "#d0d7de"
+    text_main = "#111827"
+    text_muted = "#374151"
+    border_col = "#cbd5e1"
     tab_bg = "#f0f4f8"
-    tab_text = "#24292f"
+    tab_text = "#111827"
     info_bg = "#f0f7ff"
     info_border = "#0969da"
     cart_bg = "#fff8e1"
-    cart_text = "#1f2328"
+    cart_text = "#111827"
     kpi_bg = "linear-gradient(135deg, #ffffff 0%, #f0f7ff 100%)"
     btn_bg = "#ffffff"
-    btn_text = "#1f2328"
+    btn_text = "#111827"
     dialog_bg = "#ffffff"
     footer_warn_bg = "#fff8c5"
     footer_warn_border = "#bf8700"
     footer_warn_text = "#7d4e00"
-    alert_css = ""
+    color_scheme_css = "light"
+    alert_css = """
+    div[data-testid="stAlert"] p,
+    div[data-testid="stAlert"] li,
+    div[data-testid="stAlert"] span,
+    div[data-testid="stAlert"] strong,
+    div[data-testid="stAlert"] b {
+        color: #111827 !important;
+    }
+    """
 
 st.markdown(
     f"""
     <style>
     /* ===== 1. 全域背景與主文字 ===== */
     .stApp {{
+        color-scheme: {color_scheme_css} !important;
         background-color: {bg_app} !important;
         color: {text_main} !important;
     }}
@@ -1128,14 +1302,22 @@ st.markdown(
     div[role="dialog"],
     div[role="dialog"] > div,
     div[role="dialog"] > div > div,
+    div[role="dialog"] section,
+    div[role="dialog"] header,
+    div[role="dialog"] main,
     div[role="dialog"] div[data-testid="stVerticalBlock"],
     div[role="dialog"] div[data-testid="stHorizontalBlock"],
     div[role="dialog"] div[data-testid="stElementContainer"],
     div[role="dialog"] div[data-testid="stMarkdown"],
     div[role="dialog"] div[data-testid="stMarkdownContainer"],
+    div[data-testid="stDialog"],
+    div[data-testid="stDialog"] > div,
+    div[data-testid="stDialog"] > div > div,
     div[data-testid="stModal"],
     div[data-testid="stModal"] > div,
-    div[data-testid="stDialog"] > div {{
+    div[data-baseweb="modal"],
+    div[data-baseweb="modal"] > div {{
+        color-scheme: {color_scheme_css} !important;
         background-color: {dialog_bg} !important;
         color: {text_main} !important;
     }}
@@ -1163,7 +1345,6 @@ st.markdown(
         fill: {text_main} !important;
         background: transparent !important;
     }}
-    /* 彈窗內的輸入框與下拉選單 */
     div[role="dialog"] input,
     div[role="dialog"] textarea,
     div[role="dialog"] div[data-baseweb="input"],
@@ -1175,7 +1356,6 @@ st.markdown(
         -webkit-text-fill-color: {text_main} !important;
         border-color: {border_col} !important;
     }}
-    /* 彈窗裡面的 6 種狀態色塊卡片維持固定深色字 */
     div[role="dialog"] .tt-green, div[role="dialog"] .tt-green * {{ background-color: #dafbe1 !important; color: #116329 !important; }}
     div[role="dialog"] .tt-red, div[role="dialog"] .tt-red * {{ background-color: #ffebe9 !important; color: #82071e !important; }}
     div[role="dialog"] .tt-blue, div[role="dialog"] .tt-blue * {{ background-color: #ddf4ff !important; color: #0550ae !important; }}
@@ -1241,7 +1421,6 @@ st.markdown(
         fill: {text_main} !important;
         color: {text_main} !important;
     }}
-    /* 展開後的下拉清單（渲染在 body 外層） */
     div[data-baseweb="popover"],
     div[data-baseweb="popover"] > div,
     div[data-baseweb="menu"],
@@ -1292,10 +1471,10 @@ st.markdown(
         color: {text_main} !important;
     }}
 
-    /* ===== 7. st.success / st.info / st.warning / st.error 深色模式高對比 ===== */
+    /* ===== 7. st.success / st.info / st.warning / st.error 高對比（務必放在文字覆蓋規則之後） ===== */
     {alert_css}
 
-    /* ===== 8. 狀態色塊卡片（固定淺色底 → 強制深色字，絕不被覆蓋） ===== */
+    /* ===== 8. 狀態色塊卡片（固定淺色底 → 強制深色字） ===== */
     .tt-green, .tt-green * {{ color: #116329 !important; }}
     .tt-red, .tt-red * {{ color: #82071e !important; }}
     .tt-blue, .tt-blue * {{ color: #0550ae !important; }}
@@ -1370,7 +1549,7 @@ st.markdown(
         box-shadow: 0 2px 8px rgba(0,0,0,0.05);
     }}
     .kpi-label {{ color: {text_muted} !important; font-size: 0.9em; font-weight: 700; margin-bottom: 6px; }}
-    .kpi-val {{ color: #38bdf8 !important; font-size: 1.9em; font-weight: 800; line-height: 1.1; }}
+    .kpi-val {{ color: #0284c7 !important; font-size: 1.9em; font-weight: 800; line-height: 1.1; }}
 
     div[data-baseweb="tab-list"] {{
         gap: 14px !important;
@@ -1497,7 +1676,7 @@ st.markdown(
     }}
     .footer-warning, .footer-warning * {{ color: {footer_warn_text} !important; }}
     .footer-credit {{ margin-top: 10px; padding: 10px 14px; text-align: center; font-size: 0.95em; color: {text_muted} !important; }}
-    .footer-credit a {{ color: #38bdf8 !important; text-decoration: none; font-weight: 600; }}
+    .footer-credit a {{ color: #0284c7 !important; text-decoration: none; font-weight: 600; }}
     .footer-credit a:hover {{ text-decoration: underline; }}
     @media (max-width: 768px) {{
         .block-container {{ padding-top: 0.8rem !important; padding-left: 0.6rem !important; padding-right: 0.6rem !important; max-width: 100% !important; }}
@@ -1548,11 +1727,11 @@ def render_teacher_summary(df_all: pd.DataFrame, teacher_name: str):
     extra_html = "".join(extra_parts)
     st.markdown(
         f"<div class='teacher-info-box'>"
-        f"<b>教師姓名：</b>{teacher_name} ｜ "
-        f"<b>代碼：</b>{code} ｜ "
-        f"<b>科別：</b>{dept} ｜ "
-        f"<b>職稱/身分別：</b>{title} ｜ "
-        f"<b>排課總時數：</b>{total_hours} 節 ｜ "
+        f"<b>教師姓名：</b>{teacher_name}　｜　"
+        f"<b>代碼：</b>{code}　｜　"
+        f"<b>科別：</b>{dept}　｜　"
+        f"<b>職稱/身分別：</b>{title}　｜　"
+        f"<b>排課總時數：</b>{total_hours} 節　｜　"
         f"<b>超鐘數：</b>{overtime_hours} 節"
         f"{extra_html}"
         f"</div>",
@@ -1705,16 +1884,16 @@ def generate_swap_docx(
         p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER
         p_title.paragraph_format.space_before = Pt(0)
         p_title.paragraph_format.space_after = Pt(6)
-        r_title = p_title.add_run("臺中市立大甲高級中等學校 教師調代課單")
+        r_title = p_title.add_run("臺中市立大甲高級中等學校　教師調代課單")
         set_run_font(r_title, font_name=font_name, size_pt=20, bold=True)
 
-        leave_checks = " ".join(
+        leave_checks = "　".join(
             [f"{'☑' if leave_type == lt else '□'}{lt}" for lt in ["事假", "病假", "公假", "其他"]]
         )
         p_info = doc.add_paragraph()
         p_info.paragraph_format.space_before = Pt(0)
         p_info.paragraph_format.space_after = Pt(3)
-        r_info = p_info.add_run(f"姓名：{teacher_name}   假別：{leave_checks}____________")
+        r_info = p_info.add_run(f"姓名：{teacher_name}　　　假別：{leave_checks}____________")
         set_run_font(r_info, font_name=font_name, size_pt=12.5)
 
         p_date = doc.add_paragraph()
@@ -1748,7 +1927,7 @@ def generate_swap_docx(
         tblPr.append(tblBorders)
 
         c_orig_hdr = table.cell(0, 0).merge(table.cell(0, 5))
-        set_cell_text(c_orig_hdr, "原 課", font_name=font_name, size_pt=13, bold=True)
+        set_cell_text(c_orig_hdr, "原　課", font_name=font_name, size_pt=13, bold=True)
         c_new_hdr = table.cell(0, 6).merge(table.cell(0, 13))
         set_cell_text(c_new_hdr, "調代課程", font_name=font_name, size_pt=13, bold=True)
         table.rows[0].height_rule = WD_ROW_HEIGHT_RULE.EXACTLY
@@ -1817,7 +1996,7 @@ def generate_swap_docx(
 
         c_foot = table.cell(7, 0).merge(table.cell(7, 13))
         set_cell_text(
-            c_foot, " □ 無課務問題        教學組：",
+            c_foot, "　□ 無課務問題　　　　　　　　教學組：",
             font_name=font_name, size_pt=12, align=WD_ALIGN_PARAGRAPH.LEFT,
         )
         table.rows[7].height_rule = WD_ROW_HEIGHT_RULE.EXACTLY
@@ -1877,7 +2056,7 @@ def build_printable_html(
     ]
     roc_s_y = start_date.year - 1911
     roc_e_y = end_date.year - 1911
-    leave_checks = " ".join(
+    leave_checks = "　".join(
         [f"{'☑' if leave_type == lt else '□'}{lt}" for lt in ["事假", "病假", "公假", "其他"]]
     )
     font_css = FONT_CSS_MAP.get(font_name, '"DFKai-SB", "BiauKai", "標楷體", serif')
@@ -1933,13 +2112,13 @@ def build_printable_html(
         pages_html.append(
             f"""
             <div class="sheet" style="{page_break}">
-                <h2>臺中市立大甲高級中等學校 教師調代課單</h2>
-                <div class="meta">姓名：{html.escape(teacher_name)}   假別：{leave_checks}____________</div>
+                <h2>臺中市立大甲高級中等學校　教師調代課單</h2>
+                <div class="meta">姓名：{html.escape(teacher_name)}　　　假別：{leave_checks}____________</div>
                 <div class="meta">請假日期：自 {roc_s_y} 年 {start_date.month} 月 {start_date.day} 日 起至 {roc_e_y} 年 {end_date.month} 月 {end_date.day} 日 止</div>
                 <table>
                     <thead>
                         <tr>
-                            <th colspan="6" class="thick-r">原 課</th>
+                            <th colspan="6" class="thick-r">原　課</th>
                             <th colspan="8" class="thick-l">調代課程</th>
                         </tr>
                         <tr>
@@ -1953,7 +2132,7 @@ def build_printable_html(
                     </thead>
                     <tbody>
                         {''.join(body_rows)}
-                        <tr><td colspan="14" class="foot"> □ 無課務問題        教學組：</td></tr>
+                        <tr><td colspan="14" class="foot">　□ 無課務問題　　　　　　　　教學組：</td></tr>
                     </tbody>
                 </table>
                 <div class="notes">
@@ -2137,7 +2316,7 @@ if not st.session_state.get("auth_user"):
             </span>
         </div>
         <div class='footer-credit'>
-            創作者：<strong>余鼎元</strong> ｜ 有問題可以跟我聯絡：<a href='mailto:t1112@djsh.tc.edu.tw'>t1112@djsh.tc.edu.tw</a>
+            創作者：<strong>余鼎元</strong>　｜　有問題可以跟我聯絡：<a href='mailto:t1112@djsh.tc.edu.tw'>t1112@djsh.tc.edu.tw</a>
         </div>
         """,
         unsafe_allow_html=True,
@@ -2244,7 +2423,7 @@ def try_add_swap(item: dict):
 
     orig_past = is_lesson_in_past(item["orig_date"], item["orig_period"])
     tgt_past = is_lesson_in_past(item["tgt_date"], item["tgt_period"])
-    past_note = " ⏰ **警告：您選擇了早於當下時間的課程！**" if (orig_past or tgt_past) else ""
+    past_note = "　⏰ **警告：您選擇了早於當下時間的課程！**" if (orig_past or tgt_past) else ""
     action_lbl = "代課" if item.get("swap_type") == "代課" else "調課"
 
     if (item["orig_period"] == "第八節") != (item["tgt_period"] == "第八節"):
@@ -2282,49 +2461,7 @@ def render_noon_line():
 
 @st.dialog("🔄 選擇對調／代課方式", width="large")
 def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
-    _is_d = "深色" in st.session_state.get("theme_mode", "淺色")
-    _dbg = "#0f172a" if _is_d else "#ffffff"
-    _dsurf = "#1e293b" if _is_d else "#ffffff"
-    _dtxt = "#f8fafc" if _is_d else "#1f2328"
-    _dbdr = "#475569" if _is_d else "#d0d7de"
-    st.markdown(
-        f"""
-        <style>
-        div[role="dialog"],
-        div[role="dialog"] > div,
-        div[role="dialog"] > div > div,
-        div[role="dialog"] div[data-testid="stVerticalBlock"],
-        div[role="dialog"] div[data-testid="stHorizontalBlock"],
-        div[role="dialog"] div[data-testid="stElementContainer"],
-        div[role="dialog"] div[data-testid="stMarkdown"],
-        div[role="dialog"] div[data-testid="stMarkdownContainer"] {{
-            background-color: {_dbg} !important;
-            color: {_dtxt} !important;
-        }}
-        div[role="dialog"] p,
-        div[role="dialog"] label,
-        div[role="dialog"] span,
-        div[role="dialog"] h1, div[role="dialog"] h2, div[role="dialog"] h3, div[role="dialog"] h4,
-        div[role="dialog"] div[data-testid="stCaptionContainer"] *,
-        div[role="dialog"] div[data-testid="stCheckbox"] label *,
-        div[role="dialog"] div[data-testid="stWidgetLabel"] * {{
-            color: {_dtxt} !important;
-        }}
-        div[role="dialog"] input,
-        div[role="dialog"] textarea,
-        div[role="dialog"] div[data-baseweb="input"],
-        div[role="dialog"] div[data-baseweb="base-input"],
-        div[role="dialog"] div[data-baseweb="select"],
-        div[role="dialog"] div[data-baseweb="select"] > div {{
-            background-color: {_dsurf} !important;
-            color: {_dtxt} !important;
-            -webkit-text-fill-color: {_dtxt} !important;
-            border-color: {_dbdr} !important;
-        }}
-        </style>
-        """,
-        unsafe_allow_html=True,
-    )
+    apply_dialog_theme_force()
 
     orig_day = orig_row["星期"]
     orig_period = orig_row["節次"]
@@ -2343,8 +2480,8 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
         )
 
     st.markdown(
-        f"#### 班級：**{orig_class}** ｜ 原課程：**{actual_orig_date.month}/{actual_orig_date.day} (星期{orig_day}) {orig_period} {orig_subject}**"
-        + (f" ｜ 科別：**{orig_dept}**" if orig_dept else "")
+        f"#### 班級：**{orig_class}**　｜　原課程：**{actual_orig_date.month}/{actual_orig_date.day} (星期{orig_day}) {orig_period} {orig_subject}**"
+        + (f"　｜　科別：**{orig_dept}**" if orig_dept else "")
     )
 
     mode_key = f"dlg_mode_btn_{orig_class}_{orig_day}_{orig_period}"
@@ -2380,7 +2517,7 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
             )
         with dc2:
             st.caption(
-                "🔵 原課程 🟢 可調課 🟡 第八節鐘點費不同 🚫 本人已有課（禁止調） 🔴 對方衝堂（可強行） ⬜ 無排課（可強行） ⛔ 週三 6、7 節禁調 ⏰ 早於當下時間"
+                "🔵 原課程　🟢 可調課　🟡 第八節鐘點費不同　🚫 本人已有課（禁止調）　🔴 對方衝堂（可強行）　⬜ 無排課（可強行）　⛔ 週三 6、7 節禁調　⏰ 早於當下時間"
             )
 
         df_cls = df_all[df_all["班級名稱"] == orig_class]
@@ -2526,8 +2663,8 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
 
     else:
         st.caption(
-            f"代課時段：**{actual_orig_date.month}/{actual_orig_date.day} (星期{orig_day}) {orig_period}** ｜ "
-            f"班級：**{orig_class}** ｜ 科目：**{orig_subject}**"
+            f"代課時段：**{actual_orig_date.month}/{actual_orig_date.day} (星期{orig_day}) {orig_period}**　｜　"
+            f"班級：**{orig_class}**　｜　科目：**{orig_subject}**"
             + (f"（原科別：**{orig_dept}**）" if orig_dept else "")
         )
 
@@ -2643,6 +2780,7 @@ def show_download_confirm_dialog(
     docx_bytes: bytes, docx_filename: str, form_teacher: str,
     leave_type: str, leave_start: date, leave_end: date, items: list,
 ):
+    apply_dialog_theme_force()
     st.markdown("下載 Word 調代課單時，**是否要同時傳送通知給被調課老師與課務編輯？**")
     c1, c2 = st.columns(2)
     with c1:
@@ -2742,7 +2880,7 @@ with tab_swap:
                     show_swap_dialog(df_total, teacher_a, lesson_map[picked_lbl], orig_date, tgt_week_date)
 
                 st.markdown(f"#### 🗓️ **{teacher_a}** 老師 個人週課表（點選按鈕會跳出調課／代課視窗）")
-                st.caption("🟣 紫色：已加入清單 ⛔ 灰色：週三下午 6、7 節禁調 ⏰ 早於當下時間（點擊會跳出警告）")
+                st.caption("🟣 紫色：已加入清單　⛔ 灰色：週三下午 6、7 節禁調　⏰ 早於當下時間（點擊會跳出警告）")
 
                 view_mode = st.radio(
                     "課表檢視模式",
@@ -2905,7 +3043,7 @@ with tab_swap:
                         f"<b>{idx + 1}.</b> <span class='{tag_cls}'>{tag_text}</span>"
                         f"<b>原：</b>{item['orig_date'].month}/{item['orig_date'].day} ({item['orig_day']}) "
                         f"{item['orig_period']} {item['orig_class']} {item['orig_subject']} "
-                        f"<b> ➔ 調/代：</b>{item['tgt_date'].month}/{item['tgt_date'].day} ({item['tgt_day']}) "
+                        f"<b>　➔　調/代：</b>{item['tgt_date'].month}/{item['tgt_date'].day} ({item['tgt_day']}) "
                         f"{item['tgt_period']} {item['tgt_class']} {item['tgt_subject']}{tgt_t_str}"
                         f"</div>",
                         unsafe_allow_html=True,
@@ -3360,8 +3498,8 @@ if st.session_state.get("auth_role") != "教師":
             else:
                 cur_row = cur_df.iloc[0]
                 st.caption(
-                    f"目前資料：**科目**：{cur_row['科目']} ｜ "
-                    f"**授課老師**：{cur_row['教師姓名']} ｜ "
+                    f"目前資料：**科目**：{cur_row['科目']}　｜　"
+                    f"**授課老師**：{cur_row['教師姓名']}　｜　"
                     f"**教室/備註**：{cur_row.get('教室/備註', '')}"
                 )
                 all_teachers_list = sorted(
@@ -3551,3 +3689,25 @@ with st.expander("💬 意見回饋／使用遇到問題？點此留言給我"):
         if fb_submit:
             if not fb_msg.strip():
                 st.warning("⚠️ 請先輸入您的意見或問題描述再送出。")
+            else:
+                try:
+                    submit_feedback(fb_user, fb_cat, fb_msg)
+                    st.success("✅ 感謝您的回饋！留言已送出，我會盡快查看並處理。")
+                except Exception as e:
+                    st.error(f"❌ 送出失敗：{e}")
+
+# ---------- 頁面底部警語與創作者聯絡資訊 ----------
+st.markdown(
+    """
+    <div class='footer-warning'>
+        ⚠️ 調代課僅供參考，正式課務與規定仍依教學組為準。<br>
+        <span style='font-size:0.92em;font-weight:500;'>
+            💡 本系統由衛生組基於資訊興趣開發，方便同仁輔助使用，非教學組官方系統。
+        </span>
+    </div>
+    <div class='footer-credit'>
+        創作者：<strong>余鼎元</strong>　｜　有問題可以跟我聯絡：<a href='mailto:t1112@djsh.tc.edu.tw'>t1112@djsh.tc.edu.tw</a>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
