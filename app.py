@@ -343,11 +343,15 @@ def log_download_event(
         ])
         load_download_logs.clear()
 
-        auth_u = st.session_state.get("auth_user", "").strip()
-        if auth_u:
+        # 優先使用「請假教師本人」的職編，代為申請時紀錄會正確歸到對方名下
+        owner_code = (
+            find_teacher_code_by_name(df_total, teacher_name)
+            or st.session_state.get("auth_user", "").strip()
+        )
+        if owner_code:
             ws_t = get_or_create_worksheet(sh, TEACHER_SWAP_LOG_SHEET, TEACHER_SWAP_HEADERS)
             ws_t.append_row([
-                now_str, auth_u, teacher_name, action, leave_type, len(items),
+                now_str, owner_code, teacher_name, action, leave_type, len(items),
                 start_d.strftime("%Y/%m/%d"), end_d.strftime("%Y/%m/%d"),
                 summary, ip, dev_summary, ua[:200],
             ])
@@ -374,8 +378,11 @@ def save_teacher_swap_record(
     ip, ua = get_client_info()
     dev_summary = parse_device_summary(ua)
     summary = format_swap_summary(items)
+
+    # 優先使用「請假教師本人」的職編，代為申請時紀錄會正確歸到對方名下
+    owner_code = find_teacher_code_by_name(df_all, teacher_name) or user_code.strip()
     ws_t.append_row([
-        now_str, user_code.strip(), teacher_name.strip(),
+        now_str, owner_code, teacher_name.strip(),
         "手動儲存調課紀錄", leave_type, len(items),
         start_d.strftime("%Y/%m/%d"), end_d.strftime("%Y/%m/%d"),
         summary, ip, dev_summary, ua[:200],
@@ -408,6 +415,28 @@ def load_teacher_swap_logs():
         padded = r + [""] * max(0, len(headers) - len(r))
         records.append({headers[i]: padded[i].strip() for i in range(len(headers))})
     return records
+
+
+def delete_teacher_swap_log(rec_time: str, rec_code: str, rec_summary: str) -> bool:
+    """從『調代課紀錄』刪除指定單筆紀錄，不影響後台『下載紀錄』。"""
+    sh = get_gsheet_workbook()
+    ws = sh.worksheet(TEACHER_SWAP_LOG_SHEET)
+    all_rows = ws.get_all_values()
+    if not all_rows:
+        return False
+    start_idx = 1 if "職編" in [c.strip() for c in all_rows[0]] else 0
+    for i in range(start_idx, len(all_rows)):
+        r = all_rows[i]
+        if (
+            len(r) >= 9
+            and r[0].strip() == rec_time.strip()
+            and r[1].strip().lower() == rec_code.strip().lower()
+            and r[8].strip() == rec_summary.strip()
+        ):
+            ws.delete_rows(i + 1)
+            load_teacher_swap_logs.clear()
+            return True
+    return False
 
 
 def submit_feedback(user_label: str, category: str, message: str):
@@ -2440,13 +2469,47 @@ with st.expander(f"🗂️ 我的調代課紀錄與通知（{me_name}｜{me_code
             if not my_logs:
                 st.info("目前尚無任何個人調代課紀錄。")
             else:
-                df_my = pd.DataFrame(my_logs)
-                if "職編" in df_my.columns:
-                    df_my = df_my[df_my["職編"].astype(str).str.strip().str.lower() == me_code.lower()]
-                if len(df_my) == 0:
+                my_filtered = [
+                    r for r in my_logs
+                    if str(r.get("職編", "")).strip().lower() == me_code.lower()
+                ]
+                if not my_filtered:
                     st.info("目前尚無您的調代課紀錄。")
                 else:
-                    st.dataframe(df_my.iloc[::-1].reset_index(drop=True), use_container_width=True)
+                    for idx, r in enumerate(reversed(my_filtered)):
+                        r_time = r.get("時間", "")
+                        r_code = r.get("職編", "")
+                        r_leave = r.get("假別", "")
+                        r_cnt = r.get("節數", "")
+                        r_start = r.get("請假起日", "")
+                        r_end = r.get("請假迄日", "")
+                        r_sum = r.get("調代課明細", "")
+                        r_dev = r.get("裝置摘要", "")
+                        r_ip = r.get("來源IP", "")
+
+                        ci, cd = st.columns([5.2, 0.9])
+                        with ci:
+                            meta_extra = (
+                                f"｜{html.escape(r_dev)} ({html.escape(r_ip)})"
+                                if (r_dev or r_ip)
+                                else ""
+                            )
+                            st.markdown(
+                                f"<div class='cart-card'>"
+                                f"<b>{html.escape(r_time)}</b>｜{html.escape(r_leave)}（{html.escape(r_cnt)} 節）｜"
+                                f"{html.escape(r_start)}～{html.escape(r_end)}{meta_extra}<br>"
+                                f"{html.escape(r_sum)}"
+                                f"</div>",
+                                unsafe_allow_html=True,
+                            )
+                        with cd:
+                            st.markdown("<div style='height:10px;'></div>", unsafe_allow_html=True)
+                            if st.button("🗑️ 刪除", key=f"del_my_rec_{idx}_{r_time}", use_container_width=True):
+                                if delete_teacher_swap_log(r_time, r_code, r_sum):
+                                    st.success("已刪除該筆調代課紀錄。")
+                                    st.rerun()
+                                else:
+                                    st.error("刪除失敗，找不到對應資料列。")
         except Exception as e:
             st.warning(f"讀取『{TEACHER_SWAP_LOG_SHEET}』失敗：{e}")
 
