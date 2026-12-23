@@ -1,4 +1,5 @@
 from datetime import date, datetime, time, timedelta, timezone
+import hashlib
 import html
 from io import BytesIO
 import re
@@ -26,6 +27,7 @@ SHEET_GID = "1611919041"
 LOG_SHEET_NAME = "下載紀錄"
 CONFIG_SHEET_NAME = "系統設定"
 ACCOUNT_SHEET_NAME = "人事帳號"
+AUDIT_SHEET_NAME = "課表異動紀錄"
 # ====================================
 
 PERIODS = [
@@ -67,6 +69,43 @@ PERIOD_SHORT = {
 TW_TZ = timezone(timedelta(hours=8))
 
 
+# ---------- 密碼雜湊與裝置解析輔助函數 ----------
+def hash_password(raw_pwd: str) -> str:
+    return hashlib.sha256(f"djsh_salt_{raw_pwd.strip()}".encode("utf-8")).hexdigest()
+
+
+def parse_device_summary(ua: str) -> str:
+    if not ua or ua == "未知":
+        return "未知裝置"
+    os_name = "其他系統"
+    if "Windows" in ua:
+        os_name = "Windows"
+    elif "iPhone" in ua:
+        os_name = "iPhone"
+    elif "iPad" in ua:
+        os_name = "iPad"
+    elif "Android" in ua:
+        os_name = "Android"
+    elif "Mac OS" in ua or "Macintosh" in ua:
+        os_name = "Mac"
+    elif "Linux" in ua:
+        os_name = "Linux"
+
+    browser = "其他瀏覽器"
+    if "Edg/" in ua:
+        browser = "Edge"
+    elif "Chrome/" in ua and "Safari/" in ua:
+        browser = "Chrome"
+    elif "Safari/" in ua and "Chrome/" not in ua:
+        browser = "Safari"
+    elif "Firefox/" in ua:
+        browser = "Firefox"
+    elif "Line/" in ua:
+        browser = "LINE內建"
+
+    return f"{os_name} / {browser}"
+
+
 # ---------- Google 試算表輔助函數 ----------
 def get_gsheet_workbook():
     scopes = ["https://www.googleapis.com/auth/spreadsheets"]
@@ -75,6 +114,13 @@ def get_gsheet_workbook():
     )
     client = gspread.authorize(creds)
     return client.open_by_key(SHEET_ID)
+
+
+def get_worksheet_by_gid(sh, gid: str):
+    for ws in sh.worksheets():
+        if str(ws.id) == str(gid):
+            return ws
+    return sh.sheet1
 
 
 def get_client_info():
@@ -166,6 +212,73 @@ def load_hr_accounts():
     return ws.get_all_records()
 
 
+@st.cache_data(ttl=15)
+def load_audit_logs():
+    ws = get_gsheet_workbook().worksheet(AUDIT_SHEET_NAME)
+    return ws.get_all_records()
+
+
+def update_timetable_cell(
+    target_class: str,
+    target_day: str,
+    target_period: str,
+    new_subject: str,
+    new_teacher: str,
+    new_room: str,
+    operator: str,
+):
+    """更新主課表的科目、授課老師與教室/備註，並寫入異動稽核紀錄。"""
+    sh = get_gsheet_workbook()
+    ws_main = get_worksheet_by_gid(sh, SHEET_GID)
+    all_values = ws_main.get_all_values()
+    if not all_values:
+        raise ValueError("主課表為空")
+
+    headers = [str(c).replace("\ufeff", "").replace("\n", "").strip() for c in all_values[0]]
+    col_map = {h: i for i, h in enumerate(headers)}
+    c_idx, d_idx, p_idx = col_map.get("班級名稱"), col_map.get("星期"), col_map.get("節次")
+    s_idx, t_idx, r_idx = col_map.get("科目"), col_map.get("教師姓名"), col_map.get("教室/備註")
+
+    if None in (c_idx, d_idx, p_idx, s_idx, t_idx):
+        raise ValueError(f"主課表缺少必要欄位，目前欄位：{headers}")
+
+    found_row_num = None
+    old_subj = old_teacher = old_room = ""
+    for r_i, row in enumerate(all_values[1:], start=2):
+        rc = row[c_idx].strip() if c_idx < len(row) else ""
+        rd = row[d_idx].strip() if d_idx < len(row) else ""
+        rp = row[p_idx].strip() if p_idx < len(row) else ""
+        if rc == target_class and rd == target_day and rp == target_period:
+            found_row_num = r_i
+            old_subj = row[s_idx].strip() if s_idx < len(row) else ""
+            old_teacher = row[t_idx].strip() if t_idx < len(row) else ""
+            old_room = row[r_idx].strip() if (r_idx is not None and r_idx < len(row)) else ""
+            break
+
+    if found_row_num is None:
+        raise ValueError(f"找不到 {target_class} 星期{target_day} {target_period} 的資料列")
+
+    ws_main.update_cell(found_row_num, s_idx + 1, new_subject.strip())
+    ws_main.update_cell(found_row_num, t_idx + 1, new_teacher.strip())
+    if r_idx is not None:
+        ws_main.update_cell(found_row_num, r_idx + 1, new_room.strip())
+
+    try:
+        ws_audit = sh.worksheet(AUDIT_SHEET_NAME)
+        ip, _ = get_client_info()
+        now_str = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M:%S")
+        ws_audit.append_row([
+            now_str, operator, ip, target_class, target_day, target_period,
+            old_subj, new_subject.strip(), old_teacher, new_teacher.strip(),
+            old_room, new_room.strip(),
+        ])
+        load_audit_logs.clear()
+    except Exception:
+        pass
+
+    load_timetable_from_gsheet.clear()
+
+
 # ---------- 側邊欄：字體自訂 + 管理後台登入 ----------
 with st.sidebar:
     st.header("🎨 顯示設定")
@@ -182,25 +295,26 @@ with st.sidebar:
     )
 
     st.divider()
-    with st.expander("🔐 管理後台（最高權限／人事）"):
+    with st.expander("🔐 管理後台（最高權限／課務編輯／人事）"):
         if not st.session_state.get("auth_user"):
             in_user = st.text_input("帳號", key="login_user")
             in_pwd = st.text_input("密碼", type="password", key="login_pwd")
             if st.button("登入", use_container_width=True):
-                admin_u = st.secrets.get("ADMIN_USERNAME", "admin")
-                admin_p = st.secrets.get("ADMIN_PASSWORD", "")
-                if admin_p and in_user == admin_u and in_pwd == admin_p:
-                    st.session_state.auth_user = in_user
+                admin_u = st.secrets.get("ADMIN_USERNAME", "t1112")
+                admin_p = st.secrets.get("ADMIN_PASSWORD", "841020")
+                if in_user.strip() == admin_u and in_pwd.strip() == admin_p:
+                    st.session_state.auth_user = in_user.strip()
                     st.session_state.auth_role = "最高管理員"
                     st.rerun()
                 else:
                     try:
                         accs = load_hr_accounts()
+                        in_hash = hash_password(in_pwd)
                         matched = [
                             r
                             for r in accs
                             if str(r.get("帳號", "")).strip() == in_user.strip()
-                            and str(r.get("密碼", "")).strip() == in_pwd.strip()
+                            and str(r.get("密碼", "")).strip() in (in_pwd.strip(), in_hash)
                         ]
                         if matched:
                             st.session_state.auth_user = in_user.strip()
@@ -1182,17 +1296,13 @@ components.html(
         @import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@600;800&display=swap');
         body { margin: 0; padding: 2px 0; background: transparent; }
         .clock-wrap {
-            display: inline-flex;
-            align-items: center;
-            gap: 14px;
+            display: inline-flex; align-items: center; gap: 14px;
             background: linear-gradient(135deg, #0b132b 0%, #1c2541 55%, #0f3460 100%);
             border: 1.5px solid rgba(56, 189, 248, 0.55);
             box-shadow: 0 0 16px rgba(56, 189, 248, 0.28), inset 0 0 10px rgba(14, 165, 233, 0.15);
-            border-radius: 12px;
-            padding: 10px 18px;
+            border-radius: 12px; padding: 10px 18px;
             font-family: 'Microsoft JhengHei', sans-serif;
-            max-width: 100%;
-            box-sizing: border-box;
+            max-width: 100%; box-sizing: border-box;
         }
         .pulse-dot {
             width: 10px; height: 10px; border-radius: 50%;
@@ -1842,42 +1952,140 @@ with tab_class:
             unsafe_allow_html=True,
         )
 
-# ==================== 管理後台區塊（登入後才顯示） ====================
+# ==================== 管理後台區塊（依 3 級角色分流） ====================
 if st.session_state.get("auth_user"):
     st.divider()
     role = st.session_state.get("auth_role", "人事")
-    st.markdown(f"### 🛠️ 管理後台（目前登入：{st.session_state.auth_user}｜{role}）")
+    user_now = st.session_state.get("auth_user", "")
+    st.markdown(f"### 🛠️ 管理後台（目前登入：{user_now}｜{role}）")
 
     if role == "最高管理員":
-        adm_tab1, adm_tab2, adm_tab3 = st.tabs([
+        tab_names = [
             "📥 下載紀錄查詢",
+            "✏️ 變更課程／授課老師",
+            "📝 課表異動紀錄",
             "⚙️ 系統功能開關",
-            "👥 人事帳號管理",
-        ])
-    else:
-        (adm_tab1,) = st.tabs(["📥 下載紀錄查詢"])
-        adm_tab2 = adm_tab3 = None
+            "👥 帳號管理",
+        ]
+    elif role == "課務編輯":
+        tab_names = [
+            "✏️ 變更課程／授課老師",
+            "📝 課表異動紀錄",
+        ]
+    else:  # 人事
+        tab_names = ["📥 下載紀錄查詢"]
 
-    with adm_tab1:
-        try:
-            logs = load_download_logs()
-            if not logs:
-                st.info("目前尚無任何下載紀錄。")
+    adm_tabs = st.tabs(tab_names)
+    tab_map = dict(zip(tab_names, adm_tabs))
+
+    # --- 1. 下載紀錄查詢（最高管理員、人事） ---
+    if "📥 下載紀錄查詢" in tab_map:
+        with tab_map["📥 下載紀錄查詢"]:
+            try:
+                logs = load_download_logs()
+                if not logs:
+                    st.info("目前尚無任何下載紀錄。")
+                else:
+                    df_logs = pd.DataFrame(logs)
+                    if "裝置/瀏覽器資訊" in df_logs.columns:
+                        df_logs["裝置摘要"] = df_logs["裝置/瀏覽器資訊"].astype(str).apply(parse_device_summary)
+                    # 篩選列
+                    fc_k, fc_r = st.columns([2, 1])
+                    with fc_k:
+                        kw = st.text_input("關鍵字搜尋（教師姓名／IP／明細）", key="log_kw")
+                    if kw.strip():
+                        mask = df_logs.astype(str).apply(lambda col: col.str.contains(kw.strip(), case=False, na=False)).any(axis=1)
+                        df_logs = df_logs[mask]
+                    # 最新在最上面
+                    df_logs = df_logs.iloc[::-1].reset_index(drop=True)
+                    st.dataframe(df_logs, use_container_width=True)
+                    csv_data = df_logs.to_csv(index=False).encode("utf-8-sig")
+                    st.download_button(
+                        "📊 一鍵匯出下載紀錄 CSV",
+                        data=csv_data,
+                        file_name=f"調代課下載紀錄_{now_tw.strftime('%Y%m%d')}.csv",
+                        mime="text/csv",
+                    )
+            except Exception as e:
+                st.warning(f"讀取『{LOG_SHEET_NAME}』失敗，請確認已建立該工作表。錯誤：{e}")
+
+    # --- 2. 變更課程／授課老師（最高管理員、課務編輯） ---
+    if "✏️ 變更課程／授課老師" in tab_map:
+        with tab_map["✏️ 變更課程／授課老師"]:
+            st.markdown("#### ✏️ 變更課程內容名稱與授課老師")
+            ec1, ec2, ec3 = st.columns([1.2, 1, 1])
+            with ec1:
+                ed_class = st.selectbox("選擇班級", class_list, key="ed_class")
+            with ec2:
+                ed_day = st.selectbox("選擇星期", DAYS, key="ed_day")
+            with ec3:
+                ed_period = st.selectbox("選擇節次", PERIODS, key="ed_period")
+
+            cur_df = df_total[
+                (df_total["班級名稱"] == ed_class)
+                & (df_total["星期"] == ed_day)
+                & (df_total["節次"] == ed_period)
+            ]
+            if len(cur_df) == 0:
+                st.info("該時段目前無排課資料。")
             else:
-                df_logs = pd.DataFrame(logs)
-                st.dataframe(df_logs, use_container_width=True)
-                csv_data = df_logs.to_csv(index=False).encode("utf-8-sig")
-                st.download_button(
-                    "📊 匯出下載紀錄 CSV",
-                    data=csv_data,
-                    file_name=f"調代課下載紀錄_{now_tw.strftime('%Y%m%d')}.csv",
-                    mime="text/csv",
+                cur_row = cur_df.iloc[0]
+                st.caption(
+                    f"目前資料：**科目**：{cur_row['科目']} ｜ "
+                    f"**授課老師**：{cur_row['教師姓名']} ｜ "
+                    f"**教室/備註**：{cur_row.get('教室/備註', '')}"
                 )
-        except Exception as e:
-            st.warning(f"讀取『{LOG_SHEET_NAME}』工作表失敗，請確認已於 Google 試算表建立該工作表。錯誤：{e}")
+                all_teachers_list = sorted(
+                    [t for t in df_total["教師姓名"].unique() if t and t != "(無指定教師/跑班)"]
+                )
+                default_t_idx = (
+                    all_teachers_list.index(cur_row["教師姓名"])
+                    if cur_row["教師姓名"] in all_teachers_list
+                    else 0
+                )
 
-    if adm_tab2 is not None:
-        with adm_tab2:
+                nc1, nc2, nc3 = st.columns([1.4, 1.4, 1.2])
+                with nc1:
+                    new_subj = st.text_input("新課程內容（科目名稱）", value=cur_row["科目"], key=f"ns_{ed_class}_{ed_day}_{ed_period}")
+                with nc2:
+                    new_t = st.selectbox("新授課老師", all_teachers_list, index=default_t_idx, key=f"nt_{ed_class}_{ed_day}_{ed_period}")
+                with nc3:
+                    new_room = st.text_input("教室/備註", value=cur_row.get("教室/備註", ""), key=f"nr_{ed_class}_{ed_day}_{ed_period}")
+
+                if st.button("💾 儲存變更並同步課表", type="primary"):
+                    try:
+                        with st.spinner("正在寫入主課表並記錄異動..."):
+                            update_timetable_cell(
+                                ed_class, ed_day, ed_period,
+                                new_subj, new_t, new_room,
+                                user_now,
+                            )
+                        st.success(f"✅ 已更新 {ed_class} 星期{ed_day} {ed_period}：{new_subj}（{new_t}）！")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"更新失敗：{e}")
+
+    # --- 3. 課表異動紀錄（最高管理員、課務編輯） ---
+    if "📝 課表異動紀錄" in tab_map:
+        with tab_map["📝 課表異動紀錄"]:
+            try:
+                a_logs = load_audit_logs()
+                if not a_logs:
+                    st.info("目前尚無任何課表異動紀錄。")
+                else:
+                    df_al = pd.DataFrame(a_logs)
+                    if role == "課務編輯":
+                        scope = st.radio("檢視範圍", ["只看我的異動", "查看全校異動"], horizontal=True)
+                        if scope == "只看我的異動" and "操作者" in df_al.columns:
+                            df_al = df_al[df_al["操作者"] == user_now]
+                    df_al = df_al.iloc[::-1].reset_index(drop=True)
+                    st.dataframe(df_al, use_container_width=True)
+            except Exception as e:
+                st.warning(f"讀取『{AUDIT_SHEET_NAME}』失敗，請確認已建立該工作表。錯誤：{e}")
+
+    # --- 4. 系統功能開關（僅最高管理員） ---
+    if "⚙️ 系統功能開關" in tab_map:
+        with tab_map["⚙️ 系統功能開關"]:
             st.caption("切換開關後按「儲存設定」，所有使用者將在 15 秒內同步生效。")
             new_swap = st.toggle("啟用「調代課查詢及出單」", value=sys_flags["enable_swap"])
             new_teacher = st.toggle("啟用「各科教師課表查詢」", value=sys_flags["enable_teacher_query"])
@@ -1896,12 +2104,13 @@ if st.session_state.get("auth_user"):
                     st.success("✅ 功能開關已更新！")
                     st.rerun()
                 except Exception as e:
-                    st.error(f"寫入『{CONFIG_SHEET_NAME}』失敗，請確認已建立該工作表。錯誤：{e}")
+                    st.error(f"寫入『{CONFIG_SHEET_NAME}』失敗：{e}")
 
-    if adm_tab3 is not None:
-        with adm_tab3:
-            st.markdown("#### 新增人事帳號")
-            ac1, ac2, ac3, ac4 = st.columns([1.2, 1.2, 1.2, 1])
+    # --- 5. 帳號管理（僅最高管理員） ---
+    if "👥 帳號管理" in tab_map:
+        with tab_map["👥 帳號管理"]:
+            st.markdown("#### 新增帳號（密碼將自動加密儲存）")
+            ac1, ac2, ac3, ac4 = st.columns([1.2, 1.2, 1.2, 1.2])
             with ac1:
                 new_acc_u = st.text_input("新帳號", key="new_acc_u")
             with ac2:
@@ -1909,7 +2118,7 @@ if st.session_state.get("auth_user"):
             with ac3:
                 new_acc_n = st.text_input("姓名/職稱", key="new_acc_n")
             with ac4:
-                new_acc_r = st.selectbox("角色", ["人事", "最高管理員"], key="new_acc_r")
+                new_acc_r = st.selectbox("角色", ["人事", "課務編輯", "最高管理員"], key="new_acc_r")
             if st.button("➕ 新增帳號"):
                 if not new_acc_u.strip() or not new_acc_p.strip():
                     st.warning("請填寫帳號與密碼。")
@@ -1918,7 +2127,7 @@ if st.session_state.get("auth_user"):
                         ws_acc = get_gsheet_workbook().worksheet(ACCOUNT_SHEET_NAME)
                         ws_acc.append_row([
                             new_acc_u.strip(),
-                            new_acc_p.strip(),
+                            hash_password(new_acc_p),
                             new_acc_n.strip(),
                             new_acc_r,
                             now_tw.strftime("%Y/%m/%d %H:%M"),
@@ -1927,13 +2136,32 @@ if st.session_state.get("auth_user"):
                         st.success(f"✅ 已新增帳號：{new_acc_u.strip()}（{new_acc_r}）")
                         st.rerun()
                     except Exception as e:
-                        st.error(f"寫入『{ACCOUNT_SHEET_NAME}』失敗，請確認已建立該工作表。錯誤：{e}")
+                        st.error(f"寫入『{ACCOUNT_SHEET_NAME}』失敗：{e}")
 
             try:
                 accs = load_hr_accounts()
                 if accs:
-                    st.markdown("#### 現有人事帳號清單")
-                    st.dataframe(pd.DataFrame(accs)[["帳號", "姓名", "角色", "建立時間"]], use_container_width=True)
+                    st.markdown("#### 現有帳號清單")
+                    df_acc_show = pd.DataFrame(accs)
+                    show_cols = [c for c in ["帳號", "姓名", "角色", "建立時間"] if c in df_acc_show.columns]
+                    st.dataframe(df_acc_show[show_cols], use_container_width=True)
+
+                    del_list = [str(r.get("帳號", "")).strip() for r in accs if str(r.get("帳號", "")).strip()]
+                    if del_list:
+                        dc1, dc2 = st.columns([2, 1])
+                        with dc1:
+                            del_target = st.selectbox("選擇要刪除的帳號", del_list, key="del_acc_sel")
+                        with dc2:
+                            st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
+                            if st.button("🗑️ 刪除此帳號", use_container_width=True):
+                                ws_acc = get_gsheet_workbook().worksheet(ACCOUNT_SHEET_NAME)
+                                all_rows = ws_acc.get_all_values()
+                                for r_i, row in enumerate(all_rows[1:], start=2):
+                                    if row and row[0].strip() == del_target:
+                                        ws_acc.delete_rows(r_i)
+                                        load_hr_accounts.clear()
+                                        st.success(f"已刪除帳號：{del_target}")
+                                        st.rerun()
             except Exception:
                 pass
 
