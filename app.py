@@ -235,7 +235,6 @@ def get_teacher_dept(df_all: pd.DataFrame, teacher_name: str) -> str:
 
 # ---------- 上傳課表解析與學年度寫入輔助函數 ----------
 def parse_uploaded_timetable(uploaded_file, block_label: str, acad_year: str) -> pd.DataFrame:
-    """讀取上傳的 Excel 或 CSV 課表，統一欄位名稱並加上學年度與來源區塊。"""
     fname = uploaded_file.name.lower()
     if fname.endswith(".csv"):
         df = pd.read_csv(uploaded_file)
@@ -259,7 +258,6 @@ def parse_uploaded_timetable(uploaded_file, block_label: str, acad_year: str) ->
 
 
 def write_timetable_to_gsheet_by_year(acad_year: str, df_merged: pd.DataFrame, mode: str = "replace") -> str:
-    """將分析後的課表依學年度寫入 Google 試算表工作表（例如：課表_115-1）。"""
     safe_year = re.sub(r'[\\/*?:\[\]]', '_', acad_year.strip())
     ws_title = f"課表_{safe_year}"
     sh = get_gsheet_workbook()
@@ -294,7 +292,6 @@ def build_categorized_excel_bytes(
     df_merged: pd.DataFrame,
     block_dfs: dict,
 ) -> bytes:
-    """匯出分頁完整的 Excel 檔案（全部課表、教師課表、高一、高二、高三）。"""
     buf = BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
         df_merged.to_excel(writer, sheet_name=f"{acad_year}_全部課表"[:31], index=False)
@@ -513,7 +510,6 @@ def load_teacher_swap_logs():
 
 
 def delete_teacher_swap_log(rec_time: str, rec_code: str, rec_summary: str) -> bool:
-    """從『調代課紀錄』刪除指定單筆紀錄，不影響後台『下載紀錄』。"""
     sh = get_gsheet_workbook()
     ws = sh.worksheet(TEACHER_SWAP_LOG_SHEET)
     all_rows = ws.get_all_values()
@@ -1027,7 +1023,7 @@ with st.sidebar:
                         for r in reversed(my_logs_sb[-5:]):
                             st.markdown(
                                 f"- **{r.get('時間', '')[:10]}**｜{r.get('假別', '')} {r.get('節數', '')} 節  \n"
-                                f"  <span style='font-size:0.85em;opacity:0.75;'>{html.escape(r.get('調代課明細', '')[:36])}...</span>",
+                                f"  <span style='font-size:0.85em;opacity:0.85;'>{html.escape(r.get('調代課明細', '')[:36])}...</span>",
                                 unsafe_allow_html=True,
                             )
                 except Exception:
@@ -1063,6 +1059,28 @@ if is_dark:
     btn_bg = "#1e293b"
     btn_text = "#f8fafc"
     dialog_bg = "#0f172a"
+    footer_warn_bg = "#33270d"
+    footer_warn_border = "#f59e0b"
+    footer_warn_text = "#fef3c7"
+    alert_css = """
+    div[data-testid="stAlert"],
+    div[data-testid="stNotification"] {
+        background-color: #1e293b !important;
+        border: 1.5px solid #475569 !important;
+        color: #f8fafc !important;
+    }
+    div[data-testid="stAlert"] p,
+    div[data-testid="stAlert"] li,
+    div[data-testid="stAlert"] span,
+    div[data-testid="stAlert"] strong,
+    div[data-testid="stAlert"] div {
+        color: #f8fafc !important;
+    }
+    div[data-testid="stAlert"] code {
+        background-color: #0f172a !important;
+        color: #38bdf8 !important;
+    }
+    """
 else:
     bg_app = "#f8fafc"
     bg_sidebar = "#f1f5f9"
@@ -1081,6 +1099,10 @@ else:
     btn_bg = "#ffffff"
     btn_text = "#1f2328"
     dialog_bg = "#ffffff"
+    footer_warn_bg = "#fff8c5"
+    footer_warn_border = "#bf8700"
+    footer_warn_text = "#7d4e00"
+    alert_css = ""
 
 st.markdown(
     f"""
@@ -1093,15 +1115,25 @@ st.markdown(
         background-color: {bg_sidebar} !important;
         color: {text_main} !important;
     }}
-    div[data-testid="stDialog"] div[role="dialog"] {{
+    /* 彈出視窗（st.dialog / modal）全面套用主題背景與文字色 */
+    div[data-testid="stDialog"] div[role="dialog"],
+    div[data-baseweb="modal"] > div > div,
+    div[role="dialog"] {{
         background-color: {dialog_bg} !important;
         color: {text_main} !important;
+        border: 1.5px solid {border_col} !important;
+    }}
+    div[data-testid="stDialog"] div[role="dialog"] * {{
+        color: {text_main} !important;
+    }}
+    div[data-testid="stDialog"] button[aria-label="Close"] svg {{
+        fill: {text_main} !important;
     }}
     html, body, [class*="css"] {{
         font-family: {FONT_CSS_MAP[font_choice]} !important;
         font-size: {font_size}px !important;
     }}
-    /* 全面強制高對比文字顏色（解決深色模式字不見的問題） */
+    /* 全面強制高對比文字顏色 */
     .stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp h5, .stApp h6,
     .stApp p, .stApp label, .stApp li, .stApp strong, .stApp b, .stApp em,
     .stApp div[data-testid="stMarkdownContainer"] *,
@@ -1119,31 +1151,45 @@ st.markdown(
     section[data-testid="stSidebar"] label,
     section[data-testid="stSidebar"] p,
     section[data-testid="stSidebar"] span,
+    section[data-testid="stSidebar"] strong,
     section[data-testid="stSidebar"] div[data-testid="stMarkdownContainer"] *,
-    div[data-testid="stDialog"] h1,
-    div[data-testid="stDialog"] h2,
-    div[data-testid="stDialog"] h3,
-    div[data-testid="stDialog"] h4,
-    div[data-testid="stDialog"] p,
-    div[data-testid="stDialog"] label,
-    div[data-testid="stDialog"] span {{
+    section[data-testid="stSidebar"] div[data-testid="stExpander"] summary,
+    section[data-testid="stSidebar"] div[data-testid="stExpander"] summary * {{
         color: {text_main} !important;
     }}
-    /* 輸入框、文字區、下拉選單、下拉選項清單 */
+    /* Expander 標題底色 */
+    details[data-testid="stExpander"] > summary,
+    div[data-testid="stExpander"] > details > summary {{
+        background-color: {bg_surface} !important;
+        color: {text_main} !important;
+        border: 1px solid {border_col} !important;
+        border-radius: 8px !important;
+    }}
+    /* 輸入框、文字區、下拉選單（含科別篩選）與彈出選項清單 */
     div[data-testid="stTextInput"] input,
     div[data-testid="stTextArea"] textarea,
     div[data-testid="stDateInput"] input,
+    div[data-baseweb="select"],
     div[data-baseweb="select"] > div,
+    div[data-baseweb="select"] > div > div,
+    div[data-baseweb="select"] input,
     div[data-baseweb="select"] span,
+    div[data-baseweb="select"] div,
+    div[data-baseweb="popover"],
     div[data-baseweb="popover"] ul,
     div[data-baseweb="popover"] li,
+    div[data-baseweb="popover"] li *,
     div[role="listbox"],
-    div[role="listbox"] li {{
+    div[role="listbox"] li,
+    div[role="listbox"] li * {{
         background-color: {bg_surface} !important;
         color: {text_main} !important;
         border-color: {border_col} !important;
     }}
-    /* 一般按鈕（非 primary）高對比 */
+    div[data-baseweb="select"] svg {{
+        fill: {text_main} !important;
+    }}
+    /* 一般按鈕高對比 */
     button[data-testid="baseButton-secondary"],
     button[kind="secondary"],
     div[data-testid="stFormSubmitButton"] button {{
@@ -1157,21 +1203,14 @@ st.markdown(
         border: 1.5px dashed {border_col} !important;
         color: {text_main} !important;
     }}
-    /* 警告/成功/資訊框高對比文字 */
-    div[data-testid="stAlert"] p,
-    div[data-testid="stAlert"] li,
-    div[data-testid="stAlert"] span,
-    div[data-testid="stAlert"] strong {{
-        color: {text_main} !important;
-    }}
-    /* 淺色狀態卡片與底部警語強制深色字，避免深色模式下白底白字 */
+    {alert_css}
+    /* 淺色狀態卡片強制深色字 */
     .tt-green, .tt-green * {{ color: #116329 !important; }}
     .tt-red, .tt-red * {{ color: #82071e !important; }}
     .tt-blue, .tt-blue * {{ color: #0550ae !important; }}
     .tt-done, .tt-done * {{ color: #512a97 !important; }}
     .tt-warn, .tt-warn * {{ color: #7d4e00 !important; }}
     .tt-banned, .tt-banned * {{ color: #424a53 !important; }}
-    .footer-warning, .footer-warning * {{ color: #7d4e00 !important; }}
     .hero-banner, .hero-banner *,
     .adm-header-box, .adm-header-box * {{ color: #ffffff !important; }}
 
@@ -1351,10 +1390,11 @@ st.markdown(
     }}
     .teacher-info-box * {{ color: {text_main} !important; }}
     .footer-warning {{
-        margin-top: 28px; padding: 14px 18px; background-color: #fff8c5;
-        border: 1.5px solid #bf8700; border-radius: 8px; text-align: center;
-        font-weight: 700; font-size: 1.05em; color: #7d4e00 !important; line-height: 1.7;
+        margin-top: 28px; padding: 14px 18px; background-color: {footer_warn_bg};
+        border: 1.5px solid {footer_warn_border}; border-radius: 8px; text-align: center;
+        font-weight: 700; font-size: 1.05em; color: {footer_warn_text} !important; line-height: 1.7;
     }}
+    .footer-warning, .footer-warning * {{ color: {footer_warn_text} !important; }}
     .footer-credit {{ margin-top: 10px; padding: 10px 14px; text-align: center; font-size: 0.95em; color: {text_muted} !important; }}
     .footer-credit a {{ color: #38bdf8 !important; text-decoration: none; font-weight: 600; }}
     .footer-credit a:hover {{ text-decoration: underline; }}
@@ -1972,7 +2012,7 @@ components.html(
     height=78,
 )
 
-# ==================== 未登入阻擋：需要先登入才看得到系統資訊 ====================
+# ==================== 未登入阻擋 ====================
 if not st.session_state.get("auth_user"):
     st.markdown(
         """
@@ -2139,7 +2179,7 @@ def render_noon_line():
     )
 
 
-@st.dialog("🔄 選擇對調／代課課程", width="large")
+@st.dialog("🔄 選擇對調／代課方式", width="large")
 def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
     orig_day = orig_row["星期"]
     orig_period = orig_row["節次"]
@@ -2162,10 +2202,14 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
         + (f" ｜ 科別：**{orig_dept}**" if orig_dept else "")
     )
 
-    d_tab_swap, d_tab_sub = st.tabs(["🔄 調課（與同班其他老師對調）", "🙋 代課（找老師代這節課）"])
+    action_mode = st.radio(
+        "請選擇要處理的方式：",
+        ["🔄 調課（與同班其他老師對調）", "🙋 代課（直接選老師幫忙代課）"],
+        horizontal=True,
+        key=f"dlg_mode_{orig_class}_{orig_day}_{orig_period}",
+    )
 
-    # ==================== 頁籤 1：調課 ====================
-    with d_tab_swap:
+    if "調課" in action_mode:
         dc1, dc2 = st.columns([1.6, 2.4])
         with dc1:
             dlg_tgt_week = st.date_input(
@@ -2185,7 +2229,7 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
         for di, d in enumerate(DAYS):
             d_date = calc_date_in_week(dlg_tgt_week, d)
             hdr_cols[di + 1].markdown(
-                f"<div style='text-align:center;font-weight:700;'>星期{d}<br><span style='font-weight:400;opacity:0.75;'>({d_date.month}/{d_date.day})</span></div>",
+                f"<div style='text-align:center;font-weight:700;'>星期{d}<br><span style='font-weight:400;opacity:0.85;'>({d_date.month}/{d_date.day})</span></div>",
                 unsafe_allow_html=True,
             )
 
@@ -2319,8 +2363,7 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
                                         })
                                         st.rerun()
 
-    # ==================== 頁籤 2：代課（同科優先，跨科警告後可強行選擇） ====================
-    with d_tab_sub:
+    else:
         st.caption(
             f"代課時段：**{actual_orig_date.month}/{actual_orig_date.day} (星期{orig_day}) {orig_period}** ｜ "
             f"班級：**{orig_class}** ｜ 科目：**{orig_subject}**"
@@ -2371,11 +2414,11 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
                 f"{'🟢' if (c['same_dept'] and not c['busy']) else '🟡' if (not c['same_dept'] and not c['busy']) else '🔴'} "
                 f"{c['name']}（{c['dept']}）"
                 + ("｜該節空堂" if not c["busy"] else "｜⚠️ 該節已有課")
-                + ("" if c["same_dept"] else "｜跨科")
+                + ("" if c["same_dept"] else "｜非同科")
                 for c in candidates
             ]
             pick_idx = st.selectbox(
-                "選擇代課老師：",
+                "選擇要幫忙代課的老師：",
                 range(len(candidates)),
                 format_func=lambda i: sel_opts[i],
                 key=f"sub_pick_sel_{orig_class}_{orig_day}_{orig_period}",
@@ -2388,24 +2431,24 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
 
             if is_cross_dept and is_busy:
                 st.warning(
-                    f"⚠️ **跨科別警告**：**{chosen_name}** 老師屬於「**{chosen_dept}**」，與原課程科別「**{orig_dept}**」不同！"
+                    f"⚠️ **非同科警語**：**{chosen_name}** 老師屬於「**{chosen_dept}**」，與原課程科別「**{orig_dept}**」不同！"
                 )
                 st.error(
                     f"🚫 **衝堂警告**：**{chosen_name}** 老師在 星期{orig_day} {orig_period} 已有排課！"
                 )
-                btn_label = "⚠️ 已知悉警告，仍強行選擇跨科代課"
+                btn_label = "⚠️ 已知悉警語，仍強行選擇非同科代課"
                 force_flag = True
             elif is_cross_dept:
                 st.warning(
-                    f"⚠️ **跨科別警告**：**{chosen_name}** 老師屬於「**{chosen_dept}**」，與原課程科別「**{orig_dept}**」不同！代課通常建議同科別老師。"
+                    f"⚠️ **非同科警語**：**{chosen_name}** 老師屬於「**{chosen_dept}**」，與原課程科別「**{orig_dept}**」不同！代課通常建議同科別老師。"
                 )
-                btn_label = "⚠️ 已知悉跨科，強行選擇這位代課"
+                btn_label = "⚠️ 已知悉非同科警語，仍選擇這位老師代課"
                 force_flag = False
             elif is_busy:
                 st.error(
                     f"🚫 **衝堂警告**：**{chosen_name}** 老師在 星期{orig_day} {orig_period} 已有排課！"
                 )
-                btn_label = "⚠️ 已知悉衝堂，仍強行選擇這位代課"
+                btn_label = "⚠️ 已知悉衝堂，仍強行選擇這位老師代課"
                 force_flag = True
             else:
                 st.success(
@@ -2415,9 +2458,7 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
                 force_flag = False
 
             if st.button(btn_label, type="primary", use_container_width=True, key=f"sub_confirm_btn_{orig_class}_{orig_day}_{orig_period}_{chosen_name}"):
-                subj_note = orig_subject
-                if is_cross_dept:
-                    subj_note = f"{orig_subject}(跨科代課)"
+                subj_note = f"{orig_subject}(非同科代課)" if is_cross_dept else orig_subject
                 try_add_swap({
                     "swap_type": "代課",
                     "force_swap": force_flag,
@@ -2539,7 +2580,7 @@ with tab_swap:
                     st.session_state.selected_orig_lbl = "請選擇"
                     show_swap_dialog(df_total, teacher_a, lesson_map[picked_lbl], orig_date, tgt_week_date)
 
-                st.markdown(f"#### 🗓️ **{teacher_a}** 老師 個人週課表（點選按鈕會跳出調代課視窗）")
+                st.markdown(f"#### 🗓️ **{teacher_a}** 老師 個人週課表（點選按鈕會跳出調課／代課視窗）")
                 st.caption("🟣 紫色：已加入清單 ⛔ 灰色：週三下午 6、7 節禁調 ⏰ 早於當下時間（點擊會跳出警告）")
 
                 view_mode = st.radio(
@@ -2600,7 +2641,7 @@ with tab_swap:
                     for di, d in enumerate(DAYS):
                         d_date = calc_date_in_week(orig_date, d)
                         hdr_orig[di + 1].markdown(
-                            f"<div style='text-align:center;font-weight:700;'>星期{d}<br><span style='font-weight:400;opacity:0.75;'>({d_date.month}/{d_date.day})</span></div>",
+                            f"<div style='text-align:center;font-weight:700;'>星期{d}<br><span style='font-weight:400;opacity:0.85;'>({d_date.month}/{d_date.day})</span></div>",
                             unsafe_allow_html=True,
                         )
 
@@ -2905,7 +2946,7 @@ with st.expander(f"🗂️ 我的調代課紀錄與通知（{me_name}｜{me_code
                                 f"<div class='cart-card'>"
                                 f"<span style='background:{badge_color};color:#fff;padding:2px 8px;border-radius:6px;font-size:0.85em;font-weight:700;margin-right:6px;'>{html.escape(n_status)}</span>"
                                 f"<b>申請人：</b>{html.escape(n_app)}（{html.escape(n_kind)}）｜"
-                                f"<span style='font-size:0.88em;opacity:0.8;'>{html.escape(n_time)}</span><br>"
+                                f"<span style='font-size:0.88em;opacity:0.85;'>{html.escape(n_time)}</span><br>"
                                 f"<b>原課程：</b>{html.escape(n_orig)} <b>➔ 調入/對調：</b>{html.escape(n_tgt)}"
                                 f"</div>",
                                 unsafe_allow_html=True,
@@ -2980,7 +3021,6 @@ if st.session_state.get("auth_role") != "教師":
     adm_tabs = st.tabs(tab_names)
     tab_map = dict(zip(tab_names, adm_tabs))
 
-    # ---------- 課表上傳與分析（分區塊：教師、高一、高二、高三） ----------
     if "📤 課表上傳與分析" in tab_map:
         with tab_map["📤 課表上傳與分析"]:
             st.markdown("#### 📤 分區上傳課表並依學年度寫入 Excel／雲端試算表")
