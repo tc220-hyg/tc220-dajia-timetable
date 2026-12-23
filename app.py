@@ -259,7 +259,6 @@ def log_download_event(
             ])
             load_teacher_swap_logs.clear()
 
-        # 傳送調課通知給被調課老師
         send_swap_notifications(sh, teacher_name, items, df_total)
     except Exception:
         pass
@@ -716,7 +715,6 @@ with st.sidebar:
                 st.success(f"已登入：**{disp_user}**（{disp_role}）")
 
             with st.expander("🔑 修改密碼"):
-                # 使用 st.form 確保輸入值一定同步送出，不會誤判為空
                 with st.form("change_pwd_form", clear_on_submit=True):
                     ch_p1 = st.text_input("新密碼", type="password")
                     ch_p2 = st.text_input("再次輸入新密碼", type="password")
@@ -738,7 +736,7 @@ with st.sidebar:
                                 )
                                 st.session_state.pwd_alert = (
                                     "success",
-                                    f"✅ 密碼已成功儲存！（帳號：{disp_user} 已同步至試算表）",
+                                    "✅ 密碼已成功儲存！",
                                 )
                                 st.rerun()
                             except Exception as e:
@@ -1123,7 +1121,6 @@ def generate_swap_docx(
     roc_s_y = start_date.year - 1911
     roc_e_y = end_date.year - 1911
 
-    # 加寬最後一欄「任課教師簽章」至 3.9cm，避免「章」被斷行
     col_widths = [
         1.1, 1.1, 1.3, 1.3, 2.4, 3.7, 2.1,
         1.1, 1.1, 1.3, 1.3, 2.4, 3.6, 3.9,
@@ -1301,7 +1298,6 @@ def generate_swap_docx(
             r_n = p_n.add_run(line)
             set_run_font(r_n, font_name=font_name, size_pt=10.5)
 
-        # 新增：檔案產出時間
         p_gen = doc.add_paragraph()
         p_gen.alignment = WD_ALIGN_PARAGRAPH.RIGHT
         p_gen.paragraph_format.space_before = Pt(4)
@@ -2030,9 +2026,8 @@ with tab_swap:
         # ---------- 待印清單：請假日期自動對應調課清單 ----------
         st.divider()
         st.subheader(f"📋 調代課單待印清單（目前共 {len(st.session_state.swap_cart)} 筆）")
-        st.caption("📌 系統會自動依「原課程日期與節次」由小到大排序；請假起迄日會自動對應清單中的原課程日期。")
+        st.caption("📌 系統會自動依「原課程日期與節次」由小到大排序。")
 
-        # 自動由調課清單推算預設起迄日
         if st.session_state.swap_cart:
             auto_start = min(it["orig_date"] for it in st.session_state.swap_cart)
             auto_end = max(it["orig_date"] for it in st.session_state.swap_cart)
@@ -2050,6 +2045,26 @@ with tab_swap:
             leave_start = st.date_input("請假起日（已自動對應）", value=auto_start)
         with fc4:
             leave_end = st.date_input("請假迄日（已自動對應）", value=auto_end)
+
+        # 登入者若與「請假教師姓名」不同，跳出警語並要求勾選確認
+        auth_n_now = st.session_state.get("auth_name", "").strip()
+        is_for_other = bool(
+            st.session_state.get("auth_user")
+            and auth_n_now
+            and form_teacher.strip()
+            and form_teacher.strip() != auth_n_now
+        )
+        allow_output = True
+        if is_for_other:
+            st.warning(
+                f"⚠️ **代為產出提醒**：您目前登入的帳號是 **{auth_n_now}**，"
+                f"但調代課單上的請假教師是 **{form_teacher.strip()}**。"
+                "請確認是否為幫其他老師代為產出，以免姓名與科目不符！"
+            )
+            allow_output = st.checkbox(
+                f"我已確認是幫「{form_teacher.strip()}」老師代為產出此調代課單",
+                key="confirm_for_other_teacher",
+            )
 
         if st.session_state.swap_cart:
             st.session_state.swap_cart = sort_swap_items(st.session_state.swap_cart)
@@ -2076,20 +2091,10 @@ with tab_swap:
                         st.session_state.swap_cart.pop(idx)
                         st.rerun()
 
-            docx_buf = generate_swap_docx(
-                form_teacher or "請假教師",
-                leave_type,
-                leave_start,
-                leave_end,
-                st.session_state.swap_cart,
-                font_name=docx_font_choice,
-            )
-            docx_bytes = docx_buf.getvalue()
-            docx_filename = f"{form_teacher or '教師'}_教師調代課單_{now_tw.strftime('%Y%m%d')}.docx"
-
-            bc1, bc2, bc3, bc4 = st.columns([2, 2, 1.5, 0.8])
-            with bc1:
-                print_html = build_printable_html(
+            if not allow_output:
+                st.info("👆 請先勾選上方確認方塊，再進行列印、下載或儲存。")
+            else:
+                docx_buf = generate_swap_docx(
                     form_teacher or "請假教師",
                     leave_type,
                     leave_start,
@@ -2097,53 +2102,68 @@ with tab_swap:
                     st.session_state.swap_cart,
                     font_name=docx_font_choice,
                 )
-                components.html(print_html, height=56)
-            with bc2:
-                st.download_button(
-                    label=f"📄 下載 Word 單（{len(st.session_state.swap_cart)} 節）",
-                    data=docx_bytes,
-                    file_name=docx_filename,
-                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                    type="primary",
-                    use_container_width=True,
-                    on_click=log_download_event,
-                    args=(
-                        "下載Word調代課單",
+                docx_bytes = docx_buf.getvalue()
+                docx_filename = f"{form_teacher or '教師'}_教師調代課單_{now_tw.strftime('%Y%m%d')}.docx"
+
+                bc1, bc2, bc3, bc4 = st.columns([2, 2, 1.5, 0.8])
+                with bc1:
+                    print_html = build_printable_html(
                         form_teacher or "請假教師",
                         leave_type,
                         leave_start,
                         leave_end,
                         st.session_state.swap_cart,
-                    ),
-                )
-            with bc3:
-                if st.session_state.get("auth_user"):
-                    if st.button("💾 儲存並通知對方", use_container_width=True):
-                        try:
-                            save_teacher_swap_record(
-                                st.session_state.auth_user,
-                                form_teacher or st.session_state.get("auth_name", ""),
-                                leave_type,
-                                leave_start,
-                                leave_end,
-                                st.session_state.swap_cart,
-                                df_total,
-                            )
-                            st.success("✅ 已儲存並通知被調課老師！")
-                        except Exception as e:
-                            st.error(f"儲存失敗：{e}")
-                else:
-                    st.caption("登入後可儲存並通知")
-            with bc4:
-                if st.button("🧹 清空", use_container_width=True):
-                    st.session_state.swap_cart = []
-                    st.rerun()
+                        font_name=docx_font_choice,
+                    )
+                    components.html(print_html, height=56)
+                with bc2:
+                    st.download_button(
+                        label=f"📄 下載 Word 單（{len(st.session_state.swap_cart)} 節）",
+                        data=docx_bytes,
+                        file_name=docx_filename,
+                        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                        type="primary",
+                        use_container_width=True,
+                        on_click=log_download_event,
+                        args=(
+                            "下載Word調代課單",
+                            form_teacher or "請假教師",
+                            leave_type,
+                            leave_start,
+                            leave_end,
+                            st.session_state.swap_cart,
+                        ),
+                    )
+                with bc3:
+                    if st.session_state.get("auth_user"):
+                        if st.button("💾 儲存並通知對方", use_container_width=True):
+                            try:
+                                save_teacher_swap_record(
+                                    st.session_state.auth_user,
+                                    form_teacher or st.session_state.get("auth_name", ""),
+                                    leave_type,
+                                    leave_start,
+                                    leave_end,
+                                    st.session_state.swap_cart,
+                                    df_total,
+                                )
+                                st.success("✅ 已儲存並通知被調課老師！")
+                            except Exception as e:
+                                st.error(f"儲存失敗：{e}")
+                    else:
+                        st.caption("登入後可儲存並通知")
+                with bc4:
+                    if st.button("🧹 清空", use_container_width=True):
+                        st.session_state.swap_cart = []
+                        st.rerun()
         else:
             st.info("請先選擇教師與課程，再點選上方課表按鈕加入調代課單清單。")
 
 # ==================== 分頁 2：各科教師課表查詢 ====================
 with tab_teacher:
-    if not sys_flags["enable_teacher_query"]:
+    if not st.session_state.get("auth_user"):
+        st.info("🔒 請先從左側「登入（老師職編／管理後台）」登入後，方可檢視教師課表。")
+    elif not sys_flags["enable_teacher_query"]:
         st.warning("🚧 「各科教師課表查詢」功能目前由最高管理員暫時關閉中。")
     else:
         st.subheader("👨‍🏫 各科教師課表查詢")
@@ -2170,7 +2190,9 @@ with tab_teacher:
 
 # ==================== 分頁 3：各班級課表查詢 ====================
 with tab_class:
-    if not sys_flags["enable_class_query"]:
+    if not st.session_state.get("auth_user"):
+        st.info("🔒 請先從左側「登入（老師職編／管理後台）」登入後，方可檢視班級課表與授課老師姓名。")
+    elif not sys_flags["enable_class_query"]:
         st.warning("🚧 「各班級課表查詢」功能目前由最高管理員暫時關閉中。")
     else:
         st.subheader("🏫 各班級課表查詢")
