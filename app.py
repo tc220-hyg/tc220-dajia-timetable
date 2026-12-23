@@ -46,6 +46,9 @@ NOTIFY_HEADERS = [
     "通知時間", "被通知教師職編", "被通知教師姓名",
     "申請教師", "原課程", "調入/對調課程", "類型", "狀態",
 ]
+
+# 閒置自動登出秒數（5 分鐘 = 300 秒）
+IDLE_TIMEOUT_SECONDS = 300
 # ====================================
 
 PERIODS = [
@@ -147,6 +150,19 @@ def clear_login_failure(acct_key: str):
     st.session_state.login_guard.pop(acct_key.lower(), None)
 
 
+def clear_auth_session():
+    """清除登入狀態與暫存資料"""
+    st.session_state.swap_cart = []
+    st.session_state.selected_orig_lbl = "請選擇"
+    st.session_state.last_teacher_a = "請選擇"
+    st.session_state.swap_alert = None
+    for k in (
+        "auth_user", "auth_name", "auth_role",
+        "swap_teacher_a", "q_teacher", "last_activity_ts",
+    ):
+        st.session_state.pop(k, None)
+
+
 # ---------- Google 試算表輔助函數 ----------
 def get_gsheet_workbook():
     scopes = ["https://www.googleapis.com/auth/spreadsheets"]
@@ -206,6 +222,87 @@ def find_teacher_code_by_name(df_all: pd.DataFrame, teacher_name: str) -> str:
     if len(sub) > 0:
         return str(sub.iloc[0]["教師代碼"]).strip()
     return ""
+
+
+def get_teacher_dept(df_all: pd.DataFrame, teacher_name: str) -> str:
+    if "科別" not in df_all.columns or not teacher_name:
+        return ""
+    sub = df_all[df_all["教師姓名"] == teacher_name]
+    if len(sub) == 0:
+        return ""
+    return str(sub.iloc[0].get("科別", "")).strip()
+
+
+# ---------- 上傳課表解析與學年度寫入輔助函數 ----------
+def parse_uploaded_timetable(uploaded_file, block_label: str, acad_year: str) -> pd.DataFrame:
+    """讀取上傳的 Excel 或 CSV 課表，統一欄位名稱並加上學年度與來源區塊。"""
+    fname = uploaded_file.name.lower()
+    if fname.endswith(".csv"):
+        df = pd.read_csv(uploaded_file)
+    else:
+        df = pd.read_excel(uploaded_file)
+
+    df.columns = [
+        str(c).replace("\ufeff", "").replace("\n", "").strip()
+        for c in df.columns
+    ]
+    df = df.dropna(how="all").copy()
+    for col in df.columns:
+        df[col] = df[col].fillna("").astype(str).str.strip()
+
+    if "教師姓名" in df.columns:
+        df["教師姓名"] = df["教師姓名"].apply(clean_teacher_name)
+
+    df.insert(0, "來源區塊", block_label)
+    df.insert(0, "學年度", acad_year.strip())
+    return df
+
+
+def write_timetable_to_gsheet_by_year(acad_year: str, df_merged: pd.DataFrame, mode: str = "replace") -> str:
+    """將分析後的課表依學年度寫入 Google 試算表工作表（例如：課表_115-1）。"""
+    safe_year = re.sub(r'[\\/*?:\[\]]', '_', acad_year.strip())
+    ws_title = f"課表_{safe_year}"
+    sh = get_gsheet_workbook()
+
+    headers = list(df_merged.columns)
+    values = [headers] + df_merged.fillna("").astype(str).values.tolist()
+
+    try:
+        ws = sh.worksheet(ws_title)
+        if mode == "replace":
+            ws.clear()
+            ws.update(values=values, range_name="A1")
+        else:
+            existing = ws.get_all_values()
+            if not existing:
+                ws.update(values=values, range_name="A1")
+            else:
+                ws.append_rows(df_merged.fillna("").astype(str).values.tolist())
+    except gspread.WorksheetNotFound:
+        ws = sh.add_worksheet(
+            title=ws_title,
+            rows=max(200, len(values) + 20),
+            cols=max(10, len(headers) + 2),
+        )
+        ws.update(values=values, range_name="A1")
+
+    return ws_title
+
+
+def build_categorized_excel_bytes(
+    acad_year: str,
+    df_merged: pd.DataFrame,
+    block_dfs: dict,
+) -> bytes:
+    """匯出分頁完整的 Excel 檔案（全部課表、教師課表、高一、高二、高三）。"""
+    buf = BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        df_merged.to_excel(writer, sheet_name=f"{acad_year}_全部課表"[:31], index=False)
+        for label, bdf in block_dfs.items():
+            if bdf is not None and len(bdf) > 0:
+                bdf.to_excel(writer, sheet_name=label[:31], index=False)
+    buf.seek(0)
+    return buf.getvalue()
 
 
 def send_swap_notifications(sh, applicant_name: str, items: list, df_all: pd.DataFrame):
@@ -343,7 +440,6 @@ def log_download_event(
         ])
         load_download_logs.clear()
 
-        # 優先使用「請假教師本人」的職編，代為申請時紀錄會正確歸到對方名下
         owner_code = (
             find_teacher_code_by_name(df_total, teacher_name)
             or st.session_state.get("auth_user", "").strip()
@@ -379,7 +475,6 @@ def save_teacher_swap_record(
     dev_summary = parse_device_summary(ua)
     summary = format_swap_summary(items)
 
-    # 優先使用「請假教師本人」的職編，代為申請時紀錄會正確歸到對方名下
     owner_code = find_teacher_code_by_name(df_all, teacher_name) or user_code.strip()
     ws_t.append_row([
         now_str, owner_code, teacher_name.strip(),
@@ -710,9 +805,21 @@ for k, v in {
     "selected_orig_lbl": "請選擇",
     "last_teacher_a": "請選擇",
     "login_guard": {},
+    "idle_logout_msg": None,
 }.items():
     if k not in st.session_state:
         st.session_state[k] = v
+
+# ---------- 閒置 5 分鐘自動登出檢查 ----------
+if st.session_state.get("auth_user"):
+    now_ts = datetime.now(TW_TZ).timestamp()
+    last_ts = st.session_state.get("last_activity_ts", now_ts)
+    if (now_ts - last_ts) >= IDLE_TIMEOUT_SECONDS:
+        clear_auth_session()
+        st.session_state.idle_logout_msg = "⏰ 系統偵測到您已閒置超過 5 分鐘，為保護帳號安全已自動登出，請重新登入。"
+        st.rerun()
+    else:
+        st.session_state.last_activity_ts = now_ts
 
 # ---------- 側邊欄：主題切換 + 字體自訂 + 登入 + 個人調代課紀錄 ----------
 with st.sidebar:
@@ -740,6 +847,10 @@ with st.sidebar:
 
     st.divider()
     with st.expander("🔐 登入（老師職編／管理後台）", expanded=True):
+        if st.session_state.idle_logout_msg:
+            st.warning(st.session_state.idle_logout_msg)
+            st.session_state.idle_logout_msg = None
+
         if st.session_state.pwd_alert:
             lv, msg = st.session_state.pwd_alert
             if lv == "success":
@@ -749,9 +860,11 @@ with st.sidebar:
             st.session_state.pwd_alert = None
 
         if not st.session_state.get("auth_user"):
-            in_user = st.text_input("帳號（老師請輸入職編／教師代碼）", key="login_user")
-            in_pwd = st.text_input("密碼（預設與職編相同）", type="password", key="login_pwd")
-            if st.button("登入", use_container_width=True):
+            with st.form("login_form", clear_on_submit=False):
+                in_user = st.text_input("帳號（老師請輸入職編／教師代碼）", key="login_user")
+                in_pwd = st.text_input("密碼（預設與職編相同）", type="password", key="login_pwd")
+                login_submitted = st.form_submit_button("登入", use_container_width=True)
+            if login_submitted:
                 u = in_user.strip()
                 p = in_pwd.strip()
                 if not u:
@@ -770,6 +883,7 @@ with st.sidebar:
                             st.session_state.auth_user = u
                             st.session_state.auth_name = "最高管理員"
                             st.session_state.auth_role = "最高管理員"
+                            st.session_state.last_activity_ts = datetime.now(TW_TZ).timestamp()
                             st.rerun()
                         else:
                             matched = []
@@ -801,6 +915,7 @@ with st.sidebar:
                                 st.session_state.auth_role = str(
                                     matched[0].get("角色", "人事")
                                 ).strip() or "人事"
+                                st.session_state.last_activity_ts = datetime.now(TW_TZ).timestamp()
                                 if acc_name:
                                     st.session_state["swap_dept_a"] = "全部科別"
                                     st.session_state["swap_teacher_a"] = acc_name
@@ -818,6 +933,7 @@ with st.sidebar:
                                     st.session_state.auth_user = u
                                     st.session_state.auth_name = t_name
                                     st.session_state.auth_role = "教師"
+                                    st.session_state.last_activity_ts = datetime.now(TW_TZ).timestamp()
                                     st.session_state["swap_dept_a"] = "全部科別"
                                     st.session_state["swap_teacher_a"] = t_name
                                     st.session_state["q_dept"] = "全部科別"
@@ -865,6 +981,7 @@ with st.sidebar:
                 st.success(f"已登入：**{disp_name}**（{disp_user}｜{disp_role}）")
             else:
                 st.success(f"已登入：**{disp_user}**（{disp_role}）")
+            st.caption("⏳ 閒置超過 5 分鐘將自動登出。")
 
             with st.expander("🔑 修改密碼"):
                 with st.form("change_pwd_form", clear_on_submit=True):
@@ -917,12 +1034,7 @@ with st.sidebar:
                     st.caption("暫時無法讀取紀錄。")
 
             if st.button("登出", use_container_width=True):
-                st.session_state.swap_cart = []
-                st.session_state.selected_orig_lbl = "請選擇"
-                st.session_state.last_teacher_a = "請選擇"
-                st.session_state.swap_alert = None
-                for k in ("auth_user", "auth_name", "auth_role", "swap_teacher_a", "q_teacher"):
-                    st.session_state.pop(k, None)
+                clear_auth_session()
                 st.rerun()
 
 FONT_CSS_MAP = {
@@ -938,16 +1050,19 @@ if is_dark:
     bg_sidebar = "#1e293b"
     bg_surface = "#1e293b"
     bg_surface_alt = "#0f172a"
-    text_main = "#f1f5f9"
-    text_muted = "#94a3b8"
-    border_col = "#334155"
+    text_main = "#f8fafc"
+    text_muted = "#cbd5e1"
+    border_col = "#475569"
     tab_bg = "#1e293b"
-    tab_text = "#e2e8f0"
+    tab_text = "#f1f5f9"
     info_bg = "#1e293b"
     info_border = "#38bdf8"
     cart_bg = "#2b2416"
     cart_text = "#fef3c7"
     kpi_bg = "linear-gradient(135deg, #1e293b 0%, #0f172a 100%)"
+    btn_bg = "#1e293b"
+    btn_text = "#f8fafc"
+    dialog_bg = "#0f172a"
 else:
     bg_app = "#f8fafc"
     bg_sidebar = "#f1f5f9"
@@ -963,6 +1078,9 @@ else:
     cart_bg = "#fff8e1"
     cart_text = "#1f2328"
     kpi_bg = "linear-gradient(135deg, #ffffff 0%, #f0f7ff 100%)"
+    btn_bg = "#ffffff"
+    btn_text = "#1f2328"
+    dialog_bg = "#ffffff"
 
 st.markdown(
     f"""
@@ -975,10 +1093,88 @@ st.markdown(
         background-color: {bg_sidebar} !important;
         color: {text_main} !important;
     }}
+    div[data-testid="stDialog"] div[role="dialog"] {{
+        background-color: {dialog_bg} !important;
+        color: {text_main} !important;
+    }}
     html, body, [class*="css"] {{
         font-family: {FONT_CSS_MAP[font_choice]} !important;
         font-size: {font_size}px !important;
     }}
+    /* 全面強制高對比文字顏色（解決深色模式字不見的問題） */
+    .stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp h5, .stApp h6,
+    .stApp p, .stApp label, .stApp li, .stApp strong, .stApp b, .stApp em,
+    .stApp div[data-testid="stMarkdownContainer"] *,
+    .stApp div[data-testid="stCaptionContainer"] *,
+    .stApp div[data-testid="stRadio"] label *,
+    .stApp div[data-testid="stCheckbox"] label *,
+    .stApp div[data-testid="stToggle"] label *,
+    .stApp div[data-testid="stExpander"] summary,
+    .stApp div[data-testid="stExpander"] summary *,
+    .stApp div[data-testid="stFileUploader"] label *,
+    .stApp div[data-testid="stFileUploader"] section *,
+    section[data-testid="stSidebar"] h1,
+    section[data-testid="stSidebar"] h2,
+    section[data-testid="stSidebar"] h3,
+    section[data-testid="stSidebar"] label,
+    section[data-testid="stSidebar"] p,
+    section[data-testid="stSidebar"] span,
+    section[data-testid="stSidebar"] div[data-testid="stMarkdownContainer"] *,
+    div[data-testid="stDialog"] h1,
+    div[data-testid="stDialog"] h2,
+    div[data-testid="stDialog"] h3,
+    div[data-testid="stDialog"] h4,
+    div[data-testid="stDialog"] p,
+    div[data-testid="stDialog"] label,
+    div[data-testid="stDialog"] span {{
+        color: {text_main} !important;
+    }}
+    /* 輸入框、文字區、下拉選單、下拉選項清單 */
+    div[data-testid="stTextInput"] input,
+    div[data-testid="stTextArea"] textarea,
+    div[data-testid="stDateInput"] input,
+    div[data-baseweb="select"] > div,
+    div[data-baseweb="select"] span,
+    div[data-baseweb="popover"] ul,
+    div[data-baseweb="popover"] li,
+    div[role="listbox"],
+    div[role="listbox"] li {{
+        background-color: {bg_surface} !important;
+        color: {text_main} !important;
+        border-color: {border_col} !important;
+    }}
+    /* 一般按鈕（非 primary）高對比 */
+    button[data-testid="baseButton-secondary"],
+    button[kind="secondary"],
+    div[data-testid="stFormSubmitButton"] button {{
+        background-color: {btn_bg} !important;
+        color: {btn_text} !important;
+        border: 1px solid {border_col} !important;
+    }}
+    /* 上傳檔案拖曳框 */
+    div[data-testid="stFileUploaderDropzone"] {{
+        background-color: {bg_surface} !important;
+        border: 1.5px dashed {border_col} !important;
+        color: {text_main} !important;
+    }}
+    /* 警告/成功/資訊框高對比文字 */
+    div[data-testid="stAlert"] p,
+    div[data-testid="stAlert"] li,
+    div[data-testid="stAlert"] span,
+    div[data-testid="stAlert"] strong {{
+        color: {text_main} !important;
+    }}
+    /* 淺色狀態卡片與底部警語強制深色字，避免深色模式下白底白字 */
+    .tt-green, .tt-green * {{ color: #116329 !important; }}
+    .tt-red, .tt-red * {{ color: #82071e !important; }}
+    .tt-blue, .tt-blue * {{ color: #0550ae !important; }}
+    .tt-done, .tt-done * {{ color: #512a97 !important; }}
+    .tt-warn, .tt-warn * {{ color: #7d4e00 !important; }}
+    .tt-banned, .tt-banned * {{ color: #424a53 !important; }}
+    .footer-warning, .footer-warning * {{ color: #7d4e00 !important; }}
+    .hero-banner, .hero-banner *,
+    .adm-header-box, .adm-header-box * {{ color: #ffffff !important; }}
+
     .block-container {{
         padding-top: 1.5rem !important;
         padding-bottom: 2rem !important;
@@ -1033,8 +1229,8 @@ st.markdown(
         margin-bottom: 14px;
         box-shadow: 0 2px 8px rgba(0,0,0,0.05);
     }}
-    .kpi-label {{ color: {text_muted}; font-size: 0.9em; font-weight: 700; margin-bottom: 6px; }}
-    .kpi-val {{ color: #2563eb; font-size: 1.9em; font-weight: 800; line-height: 1.1; }}
+    .kpi-label {{ color: {text_muted} !important; font-size: 0.9em; font-weight: 700; margin-bottom: 6px; }}
+    .kpi-val {{ color: #38bdf8 !important; font-size: 1.9em; font-weight: 800; line-height: 1.1; }}
 
     div[data-baseweb="tab-list"] {{
         gap: 14px !important;
@@ -1057,6 +1253,7 @@ st.markdown(
     button[data-baseweb="tab"] div,
     button[data-baseweb="tab"] span {{
         font-size: 20px !important; font-weight: 800 !important; line-height: 1.3 !important; margin: 0 !important;
+        color: {tab_text} !important;
     }}
     button[data-baseweb="tab"]:hover {{
         border-color: #0969da !important;
@@ -1094,6 +1291,14 @@ st.markdown(
         background: #cf222e; color: #ffffff !important;
         padding: 2px 8px; border-radius: 6px; font-size: 0.85em; font-weight: 700; margin-right: 6px;
     }}
+    .upload-block-card {{
+        background: {bg_surface};
+        border: 1.5px solid {border_col};
+        border-top: 4px solid #0969da;
+        border-radius: 10px;
+        padding: 14px 16px;
+        margin-bottom: 10px;
+    }}
     .tt-table-wrap {{
         width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch;
         border-radius: 10px; border: 1px solid {border_col}; background: {bg_surface};
@@ -1112,7 +1317,7 @@ st.markdown(
         border: 1px solid {border_col}; padding: 10px 6px; text-align: center;
         vertical-align: middle; height: 92px; line-height: 1.4; color: {text_main} !important;
     }}
-    table.tt-grid td.period-cell {{ background: {bg_surface_alt}; font-weight: 700; white-space: nowrap; }}
+    table.tt-grid td.period-cell {{ background: {bg_surface_alt}; font-weight: 700; white-space: nowrap; color: {text_main} !important; }}
     table.tt-grid td.empty-cell {{ background: {bg_surface_alt}; color: {text_muted} !important; }}
     table.tt-grid tr.noon-row td {{
         background: #1f2328; color: #ffffff !important; font-weight: 700;
@@ -1130,6 +1335,7 @@ st.markdown(
     .tt-warn {{ border: 1.5px solid #bf8700; background-color: #fff8c5; color: #7d4e00 !important; }}
     .tt-banned {{ border: 1.5px solid #6e7781; background-color: #eaeef2; color: #424a53 !important; }}
     .tt-normal {{ border: 1px solid {border_col}; background-color: {bg_surface}; color: {text_main} !important; }}
+    .tt-normal * {{ color: {text_main} !important; }}
     .tt-subj {{ font-weight: 700; font-size: 1.08em; }}
     .tt-meta {{ font-size: 0.95em; margin-top: 3px; }}
     .tt-badge {{ font-size: 0.86em; margin-top: 4px; font-weight: 600; }}
@@ -1143,13 +1349,14 @@ st.markdown(
         border-left: 5px solid {info_border}; border-radius: 8px; padding: 10px 16px;
         margin: 8px 0 14px 0; font-size: 0.98em; line-height: 1.6;
     }}
+    .teacher-info-box * {{ color: {text_main} !important; }}
     .footer-warning {{
         margin-top: 28px; padding: 14px 18px; background-color: #fff8c5;
         border: 1.5px solid #bf8700; border-radius: 8px; text-align: center;
         font-weight: 700; font-size: 1.05em; color: #7d4e00 !important; line-height: 1.7;
     }}
-    .footer-credit {{ margin-top: 10px; padding: 10px 14px; text-align: center; font-size: 0.95em; color: {text_muted}; }}
-    .footer-credit a {{ color: #38bdf8; text-decoration: none; font-weight: 600; }}
+    .footer-credit {{ margin-top: 10px; padding: 10px 14px; text-align: center; font-size: 0.95em; color: {text_muted} !important; }}
+    .footer-credit a {{ color: #38bdf8 !important; text-decoration: none; font-weight: 600; }}
     .footer-credit a:hover {{ text-decoration: underline; }}
     @media (max-width: 768px) {{
         .block-container {{ padding-top: 0.8rem !important; padding-left: 0.6rem !important; padding-right: 0.6rem !important; max-width: 100% !important; }}
@@ -1796,6 +2003,38 @@ if not st.session_state.get("auth_user"):
     )
     st.stop()
 
+# ==================== 前端閒置 5 分鐘自動重整觸發後端登出 ====================
+components.html(
+    f"""
+    <script>
+    (function() {{
+        const TIMEOUT_MS = {IDLE_TIMEOUT_SECONDS * 1000};
+        let idleTimer;
+        function resetIdle() {{
+            clearTimeout(idleTimer);
+            idleTimer = setTimeout(function() {{
+                try {{
+                    window.parent.location.reload();
+                }} catch (e) {{
+                    window.location.reload();
+                }}
+            }}, TIMEOUT_MS);
+        }}
+        const events = ['mousemove', 'mousedown', 'keydown', 'scroll', 'touchstart', 'click'];
+        events.forEach(function(evt) {{
+            try {{
+                window.parent.document.addEventListener(evt, resetIdle, {{ passive: true }});
+            }} catch (e) {{
+                document.addEventListener(evt, resetIdle, {{ passive: true }});
+            }}
+        }});
+        resetIdle();
+    }})();
+    </script>
+    """,
+    height=0,
+)
+
 # ==================== 已登入：載入主系統 ====================
 has_dept = "科別" in df_total.columns
 if has_dept:
@@ -1853,7 +2092,7 @@ def try_add_swap(item: dict):
     if is_tgt_in_cart(item["tgt_date"], item["tgt_day"], item["tgt_period"]):
         st.session_state.swap_alert = (
             "warning",
-            f"⚠️ 重複選擇相同時間！您要調入的 {item['tgt_date'].month}/{item['tgt_date'].day} "
+            f"⚠️ 重複選擇相同時間！您要調入/代課的 {item['tgt_date'].month}/{item['tgt_date'].day} "
             f"星期{item['tgt_day']} {item['tgt_period']} 已經被選過了，請變更其他時間！",
         )
         return False
@@ -1865,9 +2104,10 @@ def try_add_swap(item: dict):
     orig_past = is_lesson_in_past(item["orig_date"], item["orig_period"])
     tgt_past = is_lesson_in_past(item["tgt_date"], item["tgt_period"])
     past_note = " ⏰ **警告：您選擇了早於當下時間的課程！**" if (orig_past or tgt_past) else ""
+    action_lbl = "代課" if item.get("swap_type") == "代課" else "調課"
 
     if (item["orig_period"] == "第八節") != (item["tgt_period"] == "第八節"):
-        extra_msg = "（強行調課，Word 單將維持不勾選）" if item.get("force_swap", False) else ""
+        extra_msg = "（強行，Word 單將維持不勾選）" if item.get("force_swap", False) else ""
         st.session_state.swap_alert = (
             "warning",
             f"⚠️ 鐘點費不同，請注意！已將 星期{item['orig_day']} {item['orig_period']} "
@@ -1876,18 +2116,18 @@ def try_add_swap(item: dict):
     elif item.get("force_swap", False):
         st.session_state.swap_alert = (
             "warning",
-            f"⚠️ 已強行加入：{item['tgt_date'].month}/{item['tgt_date'].day} 星期{item['tgt_day']} {item['tgt_period']}（{item['tgt_subject'] or '無排課'}），"
+            f"⚠️ 已強行加入{action_lbl}：{item['tgt_date'].month}/{item['tgt_date'].day} 星期{item['tgt_day']} {item['tgt_period']}（{item['tgt_subject'] or '無排課'}），"
             f"Word 單上將維持不勾選調課／代課。{past_note}",
         )
     elif orig_past or tgt_past:
         st.session_state.swap_alert = (
             "warning",
-            f"⏰ **警告：您選擇了早於當下時間的課程！** 已加入調課：{item['tgt_date'].month}/{item['tgt_date'].day} 星期{item['tgt_day']} {item['tgt_period']}（{item['tgt_subject']}），請確認是否為補填單據。",
+            f"⏰ **警告：您選擇了早於當下時間的課程！** 已加入{action_lbl}：{item['tgt_date'].month}/{item['tgt_date'].day} 星期{item['tgt_day']} {item['tgt_period']}（{item['tgt_subject']}），請確認是否為補填單據。",
         )
     else:
         st.session_state.swap_alert = (
             "success",
-            f"✅ 已加入調課：{item['tgt_date'].month}/{item['tgt_date'].day} 星期{item['tgt_day']} {item['tgt_period']}（{item['tgt_subject']}）！（已自動依日期排序）",
+            f"✅ 已加入{action_lbl}：{item['tgt_date'].month}/{item['tgt_date'].day} 星期{item['tgt_day']} {item['tgt_period']}（{item['tgt_subject']}）！（已自動依日期排序）",
         )
     return True
 
@@ -1906,6 +2146,7 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
     orig_class = orig_row["班級名稱"]
     orig_subject = orig_row["科目"]
     actual_orig_date = calc_date_in_week(orig_date, orig_day)
+    orig_dept = get_teacher_dept(df_all, teacher_a)
 
     if is_lesson_in_past(actual_orig_date, orig_period):
         st.warning(
@@ -1918,160 +2159,281 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
 
     st.markdown(
         f"#### 班級：**{orig_class}** ｜ 原課程：**{actual_orig_date.month}/{actual_orig_date.day} (星期{orig_day}) {orig_period} {orig_subject}**"
+        + (f" ｜ 科別：**{orig_dept}**" if orig_dept else "")
     )
 
-    dc1, dc2 = st.columns([1.6, 2.4])
-    with dc1:
-        dlg_tgt_week = st.date_input(
-            "📅 選擇要對調的目標週（可跨週）",
-            value=tgt_week_date,
-            key=f"dlg_week_{orig_class}_{orig_day}_{orig_period}",
-        )
-    with dc2:
-        st.caption(
-            "🔵 原課程 🟢 可調課 🟡 第八節鐘點費不同 🚫 本人已有課（禁止調） 🔴 對方衝堂（可強行） ⬜ 無排課（可強行） ⛔ 週三 6、7 節禁調 ⏰ 早於當下時間"
-        )
+    d_tab_swap, d_tab_sub = st.tabs(["🔄 調課（與同班其他老師對調）", "🙋 代課（找老師代這節課）"])
 
-    df_cls = df_all[df_all["班級名稱"] == orig_class]
+    # ==================== 頁籤 1：調課 ====================
+    with d_tab_swap:
+        dc1, dc2 = st.columns([1.6, 2.4])
+        with dc1:
+            dlg_tgt_week = st.date_input(
+                "📅 選擇要對調的目標週（可跨週）",
+                value=tgt_week_date,
+                key=f"dlg_week_{orig_class}_{orig_day}_{orig_period}",
+            )
+        with dc2:
+            st.caption(
+                "🔵 原課程 🟢 可調課 🟡 第八節鐘點費不同 🚫 本人已有課（禁止調） 🔴 對方衝堂（可強行） ⬜ 無排課（可強行） ⛔ 週三 6、7 節禁調 ⏰ 早於當下時間"
+            )
 
-    hdr_cols = st.columns([0.85] + [2] * 5)
-    hdr_cols[0].markdown("**節次**")
-    for di, d in enumerate(DAYS):
-        d_date = calc_date_in_week(dlg_tgt_week, d)
-        hdr_cols[di + 1].markdown(
-            f"<div style='text-align:center;font-weight:700;'>星期{d}<br><span style='font-weight:400;opacity:0.75;'>({d_date.month}/{d_date.day})</span></div>",
-            unsafe_allow_html=True,
-        )
+        df_cls = df_all[df_all["班級名稱"] == orig_class]
 
-    for p in PERIODS:
-        if p == "第五節":
-            render_noon_line()
-        row_cols = st.columns([0.85] + [2] * 5)
-        row_cols[0].markdown(
-            f"<div style='padding-top:24px;font-weight:700;text-align:center;'>{p}</div>",
-            unsafe_allow_html=True,
-        )
+        hdr_cols = st.columns([0.85] + [2] * 5)
+        hdr_cols[0].markdown("**節次**")
         for di, d in enumerate(DAYS):
-            cell_tgt_date = calc_date_in_week(dlg_tgt_week, d)
-            cell_df = df_cls[(df_cls["星期"] == d) & (df_cls["節次"] == p)]
-            diff_p8 = (orig_period == "第八節") != (p == "第八節")
-            wed_banned = is_wed_afternoon_banned(d, p) or is_wed_afternoon_banned(orig_day, orig_period)
-            tgt_dup = is_tgt_in_cart(cell_tgt_date, d, p)
-            cell_past = is_lesson_in_past(cell_tgt_date, p)
-            past_badge_html = "<div class='tt-badge' style='color:#cf222e;'>⏰ 已過當下時間</div>" if cell_past else ""
-            a_busy = len(find_teacher_lessons(df_all, teacher_a, d, p)) > 0
+            d_date = calc_date_in_week(dlg_tgt_week, d)
+            hdr_cols[di + 1].markdown(
+                f"<div style='text-align:center;font-weight:700;'>星期{d}<br><span style='font-weight:400;opacity:0.75;'>({d_date.month}/{d_date.day})</span></div>",
+                unsafe_allow_html=True,
+            )
 
-            with row_cols[di + 1]:
-                if len(cell_df) == 0:
-                    if a_busy:
-                        st.markdown(
-                            f"<div class='tt-card tt-red'><div class='tt-meta'>無排課</div>"
-                            f"<div class='tt-badge'>🚫 {teacher_a}該節已有課，不可調</div>{past_badge_html}</div>",
-                            unsafe_allow_html=True,
-                        )
-                    else:
-                        if wed_banned:
-                            dup_note = "｜已選過此時間" if tgt_dup else ""
-                            st.markdown(
-                                f"<div class='tt-card tt-banned'><div class='tt-meta'>無排課</div><div class='tt-badge'>⛔ 週三下午禁調{dup_note}</div>{past_badge_html}</div>",
-                                unsafe_allow_html=True,
-                            )
-                            btn_lbl, key_pfx = "強行調課", "dlg_empty_ban"
-                        else:
-                            p8_badge = "<div class='tt-badge' style='color:#9a6700;'>⚠️ 鐘點費不同</div>" if diff_p8 else ""
-                            dup_badge = "<div class='tt-badge' style='color:#cf222e;'>⚠️ 已選過此時間</div>" if tgt_dup else ""
-                            st.markdown(
-                                f"<div class='tt-card tt-empty'><div class='tt-meta'>無排課</div>{p8_badge}{dup_badge}{past_badge_html}</div>",
-                                unsafe_allow_html=True,
-                            )
-                            btn_lbl, key_pfx = "強行選這節", "dlg_empty"
+        for p in PERIODS:
+            if p == "第五節":
+                render_noon_line()
+            row_cols = st.columns([0.85] + [2] * 5)
+            row_cols[0].markdown(
+                f"<div style='padding-top:24px;font-weight:700;text-align:center;'>{p}</div>",
+                unsafe_allow_html=True,
+            )
+            for di, d in enumerate(DAYS):
+                cell_tgt_date = calc_date_in_week(dlg_tgt_week, d)
+                cell_df = df_cls[(df_cls["星期"] == d) & (df_cls["節次"] == p)]
+                diff_p8 = (orig_period == "第八節") != (p == "第八節")
+                wed_banned = is_wed_afternoon_banned(d, p) or is_wed_afternoon_banned(orig_day, orig_period)
+                tgt_dup = is_tgt_in_cart(cell_tgt_date, d, p)
+                cell_past = is_lesson_in_past(cell_tgt_date, p)
+                past_badge_html = "<div class='tt-badge' style='color:#cf222e;'>⏰ 已過當下時間</div>" if cell_past else ""
+                a_busy = len(find_teacher_lessons(df_all, teacher_a, d, p)) > 0
 
-                        if not tgt_dup:
-                            if st.button(btn_lbl, key=f"{key_pfx}_{orig_class}_{d}_{p}_{cell_tgt_date}", use_container_width=True):
-                                try_add_swap({
-                                    "swap_type": "強行", "force_swap": True,
-                                    "orig_date": actual_orig_date, "orig_day": orig_day, "orig_period": orig_period,
-                                    "orig_class": orig_class, "orig_subject": orig_subject,
-                                    "tgt_date": cell_tgt_date, "tgt_day": d, "tgt_period": p,
-                                    "tgt_class": orig_class, "tgt_subject": "空堂強行調課",
-                                    "tgt_teacher": "",
-                                })
-                                st.rerun()
-                else:
-                    is_orig = cell_tgt_date == actual_orig_date and p == orig_period
-                    if is_orig:
-                        st.markdown(
-                            f"<div class='tt-card tt-blue'><div class='tt-subj'>{orig_subject}</div><div class='tt-meta'>{teacher_a}</div><div class='tt-badge'>■ 原課程</div>{past_badge_html}</div>",
-                            unsafe_allow_html=True,
-                        )
-                    else:
-                        r = cell_df.iloc[0]
-                        subj, other_t = r["科目"], r["教師姓名"]
+                with row_cols[di + 1]:
+                    if len(cell_df) == 0:
                         if a_busy:
-                            dup_note = "｜已選過此時間" if tgt_dup else ""
                             st.markdown(
-                                f"<div class='tt-card tt-red'><div class='tt-subj'>{subj}</div>"
-                                f"<div class='tt-meta'>{other_t}</div>"
-                                f"<div class='tt-badge'>🚫 {teacher_a}該節已有課，不可調{dup_note}</div>{past_badge_html}</div>",
+                                f"<div class='tt-card tt-red'><div class='tt-meta'>無排課</div>"
+                                f"<div class='tt-badge'>🚫 {teacher_a}該節已有課，不可調</div>{past_badge_html}</div>",
                                 unsafe_allow_html=True,
                             )
-                        elif wed_banned:
-                            dup_note = "｜已選過此時間" if tgt_dup else ""
-                            st.markdown(
-                                f"<div class='tt-card tt-banned'><div class='tt-subj'>{subj}</div><div class='tt-meta'>{other_t}</div><div class='tt-badge'>⛔ 週三下午禁調{dup_note}</div>{past_badge_html}</div>",
-                                unsafe_allow_html=True,
-                            )
+                        else:
+                            if wed_banned:
+                                dup_note = "｜已選過此時間" if tgt_dup else ""
+                                st.markdown(
+                                    f"<div class='tt-card tt-banned'><div class='tt-meta'>無排課</div><div class='tt-badge'>⛔ 週三下午禁調{dup_note}</div>{past_badge_html}</div>",
+                                    unsafe_allow_html=True,
+                                )
+                                btn_lbl, key_pfx = "強行調課", "dlg_empty_ban"
+                            else:
+                                p8_badge = "<div class='tt-badge' style='color:#9a6700;'>⚠️ 鐘點費不同</div>" if diff_p8 else ""
+                                dup_badge = "<div class='tt-badge' style='color:#cf222e;'>⚠️ 已選過此時間</div>" if tgt_dup else ""
+                                st.markdown(
+                                    f"<div class='tt-card tt-empty'><div class='tt-meta'>無排課</div>{p8_badge}{dup_badge}{past_badge_html}</div>",
+                                    unsafe_allow_html=True,
+                                )
+                                btn_lbl, key_pfx = "強行選這節", "dlg_empty"
+
                             if not tgt_dup:
-                                if st.button("強行調課", key=f"dlg_ban_{orig_class}_{d}_{p}_{other_t}_{cell_tgt_date}", use_container_width=True):
+                                if st.button(btn_lbl, key=f"{key_pfx}_{orig_class}_{d}_{p}_{cell_tgt_date}", use_container_width=True):
                                     try_add_swap({
                                         "swap_type": "強行", "force_swap": True,
                                         "orig_date": actual_orig_date, "orig_day": orig_day, "orig_period": orig_period,
                                         "orig_class": orig_class, "orig_subject": orig_subject,
                                         "tgt_date": cell_tgt_date, "tgt_day": d, "tgt_period": p,
-                                        "tgt_class": orig_class, "tgt_subject": subj,
-                                        "tgt_teacher": other_t,
+                                        "tgt_class": orig_class, "tgt_subject": "空堂強行調課",
+                                        "tgt_teacher": "",
                                     })
                                     st.rerun()
+                    else:
+                        is_orig = cell_tgt_date == actual_orig_date and p == orig_period
+                        if is_orig:
+                            st.markdown(
+                                f"<div class='tt-card tt-blue'><div class='tt-subj'>{orig_subject}</div><div class='tt-meta'>{teacher_a}</div><div class='tt-badge'>■ 原課程</div>{past_badge_html}</div>",
+                                unsafe_allow_html=True,
+                            )
                         else:
-                            b_busy = len(find_teacher_lessons(df_all, other_t, orig_day, orig_period)) > 0
-                            dup_note = "｜已選過此時間" if tgt_dup else ""
-                            if b_busy:
-                                p8_tag = "｜鐘點費不同" if diff_p8 else ""
+                            r = cell_df.iloc[0]
+                            subj, other_t = r["科目"], r["教師姓名"]
+                            if a_busy:
+                                dup_note = "｜已選過此時間" if tgt_dup else ""
                                 st.markdown(
-                                    f"<div class='tt-card tt-red'><div class='tt-subj'>{subj}</div><div class='tt-meta'>{other_t}</div><div class='tt-badge'>✕ {other_t}原時段有課{p8_tag}{dup_note}</div>{past_badge_html}</div>",
+                                    f"<div class='tt-card tt-red'><div class='tt-subj'>{subj}</div>"
+                                    f"<div class='tt-meta'>{other_t}</div>"
+                                    f"<div class='tt-badge'>🚫 {teacher_a}該節已有課，不可調{dup_note}</div>{past_badge_html}</div>",
                                     unsafe_allow_html=True,
                                 )
-                                btn_lbl, swap_t, is_force = "強行調課", "強行", True
-                            elif diff_p8:
+                            elif wed_banned:
+                                dup_note = "｜已選過此時間" if tgt_dup else ""
                                 st.markdown(
-                                    f"<div class='tt-card tt-warn'><div class='tt-subj'>{subj}</div><div class='tt-meta'>{other_t}</div><div class='tt-badge'>⚠️ 鐘點費不同{dup_note}</div>{past_badge_html}</div>",
+                                    f"<div class='tt-card tt-banned'><div class='tt-subj'>{subj}</div><div class='tt-meta'>{other_t}</div><div class='tt-badge'>⛔ 週三下午禁調{dup_note}</div>{past_badge_html}</div>",
                                     unsafe_allow_html=True,
                                 )
-                                btn_lbl, swap_t, is_force = "仍選這節", "調課", False
-                            elif cell_past:
-                                st.markdown(
-                                    f"<div class='tt-card tt-warn'><div class='tt-subj'>{subj}</div><div class='tt-meta'>{other_t}</div><div class='tt-badge'>⏰ 已過當下時間{dup_note}</div></div>",
-                                    unsafe_allow_html=True,
-                                )
-                                btn_lbl, swap_t, is_force = "仍選這節", "調課", False
+                                if not tgt_dup:
+                                    if st.button("強行調課", key=f"dlg_ban_{orig_class}_{d}_{p}_{other_t}_{cell_tgt_date}", use_container_width=True):
+                                        try_add_swap({
+                                            "swap_type": "強行", "force_swap": True,
+                                            "orig_date": actual_orig_date, "orig_day": orig_day, "orig_period": orig_period,
+                                            "orig_class": orig_class, "orig_subject": orig_subject,
+                                            "tgt_date": cell_tgt_date, "tgt_day": d, "tgt_period": p,
+                                            "tgt_class": orig_class, "tgt_subject": subj,
+                                            "tgt_teacher": other_t,
+                                        })
+                                        st.rerun()
                             else:
-                                st.markdown(
-                                    f"<div class='tt-card tt-green'><div class='tt-subj'>{subj}</div><div class='tt-meta'>{other_t}</div><div class='tt-badge'>✅ 可調課{dup_note}</div></div>",
-                                    unsafe_allow_html=True,
-                                )
-                                btn_lbl, swap_t, is_force = "選這節", "調課", False
+                                b_busy = len(find_teacher_lessons(df_all, other_t, orig_day, orig_period)) > 0
+                                dup_note = "｜已選過此時間" if tgt_dup else ""
+                                if b_busy:
+                                    p8_tag = "｜鐘點費不同" if diff_p8 else ""
+                                    st.markdown(
+                                        f"<div class='tt-card tt-red'><div class='tt-subj'>{subj}</div><div class='tt-meta'>{other_t}</div><div class='tt-badge'>✕ {other_t}原時段有課{p8_tag}{dup_note}</div>{past_badge_html}</div>",
+                                        unsafe_allow_html=True,
+                                    )
+                                    btn_lbl, swap_t, is_force = "強行調課", "強行", True
+                                elif diff_p8:
+                                    st.markdown(
+                                        f"<div class='tt-card tt-warn'><div class='tt-subj'>{subj}</div><div class='tt-meta'>{other_t}</div><div class='tt-badge'>⚠️ 鐘點費不同{dup_note}</div>{past_badge_html}</div>",
+                                        unsafe_allow_html=True,
+                                    )
+                                    btn_lbl, swap_t, is_force = "仍選這節", "調課", False
+                                elif cell_past:
+                                    st.markdown(
+                                        f"<div class='tt-card tt-warn'><div class='tt-subj'>{subj}</div><div class='tt-meta'>{other_t}</div><div class='tt-badge'>⏰ 已過當下時間{dup_note}</div></div>",
+                                        unsafe_allow_html=True,
+                                    )
+                                    btn_lbl, swap_t, is_force = "仍選這節", "調課", False
+                                else:
+                                    st.markdown(
+                                        f"<div class='tt-card tt-green'><div class='tt-subj'>{subj}</div><div class='tt-meta'>{other_t}</div><div class='tt-badge'>✅ 可調課{dup_note}</div></div>",
+                                        unsafe_allow_html=True,
+                                    )
+                                    btn_lbl, swap_t, is_force = "選這節", "調課", False
 
-                            if not tgt_dup:
-                                if st.button(btn_lbl, key=f"dlg_pick_{orig_class}_{d}_{p}_{other_t}_{cell_tgt_date}", use_container_width=True):
-                                    try_add_swap({
-                                        "swap_type": swap_t, "force_swap": is_force,
-                                        "orig_date": actual_orig_date, "orig_day": orig_day, "orig_period": orig_period,
-                                        "orig_class": orig_class, "orig_subject": orig_subject,
-                                        "tgt_date": cell_tgt_date, "tgt_day": d, "tgt_period": p,
-                                        "tgt_class": orig_class, "tgt_subject": subj,
-                                        "tgt_teacher": other_t,
-                                    })
-                                    st.rerun()
+                                if not tgt_dup:
+                                    if st.button(btn_lbl, key=f"dlg_pick_{orig_class}_{d}_{p}_{other_t}_{cell_tgt_date}", use_container_width=True):
+                                        try_add_swap({
+                                            "swap_type": swap_t, "force_swap": is_force,
+                                            "orig_date": actual_orig_date, "orig_day": orig_day, "orig_period": orig_period,
+                                            "orig_class": orig_class, "orig_subject": orig_subject,
+                                            "tgt_date": cell_tgt_date, "tgt_day": d, "tgt_period": p,
+                                            "tgt_class": orig_class, "tgt_subject": subj,
+                                            "tgt_teacher": other_t,
+                                        })
+                                        st.rerun()
+
+    # ==================== 頁籤 2：代課（同科優先，跨科警告後可強行選擇） ====================
+    with d_tab_sub:
+        st.caption(
+            f"代課時段：**{actual_orig_date.month}/{actual_orig_date.day} (星期{orig_day}) {orig_period}** ｜ "
+            f"班級：**{orig_class}** ｜ 科目：**{orig_subject}**"
+            + (f"（原科別：**{orig_dept}**）" if orig_dept else "")
+        )
+
+        sub_c1, sub_c2 = st.columns([1.4, 2])
+        with sub_c1:
+            filter_same_dept = st.checkbox(
+                "優先只顯示同科別老師",
+                value=bool(orig_dept),
+                key=f"sub_same_dept_{orig_class}_{orig_day}_{orig_period}",
+            )
+        with sub_c2:
+            sub_kw = st.text_input(
+                "搜尋教師姓名或科別",
+                placeholder="輸入姓名關鍵字...",
+                key=f"sub_kw_{orig_class}_{orig_day}_{orig_period}",
+            )
+
+        all_other_teachers = sorted([
+            t for t in df_all["教師姓名"].unique()
+            if t and t != teacher_a and t != "(無指定教師/跑班)"
+        ])
+
+        candidates = []
+        for t in all_other_teachers:
+            t_dept = get_teacher_dept(df_all, t)
+            is_same_dept = bool(orig_dept and t_dept == orig_dept)
+            if filter_same_dept and orig_dept and not is_same_dept:
+                continue
+            if sub_kw.strip() and (sub_kw.strip() not in t and sub_kw.strip() not in t_dept):
+                continue
+            is_busy = len(find_teacher_lessons(df_all, t, orig_day, orig_period)) > 0
+            candidates.append({
+                "name": t,
+                "dept": t_dept or "未標記科別",
+                "same_dept": is_same_dept,
+                "busy": is_busy,
+            })
+
+        candidates.sort(key=lambda x: (not x["same_dept"], x["busy"], x["dept"], x["name"]))
+
+        if not candidates:
+            st.info("目前篩選條件下找不到其他老師，請取消勾選「優先只顯示同科別老師」或清除搜尋關鍵字。")
+        else:
+            sel_opts = [
+                f"{'🟢' if (c['same_dept'] and not c['busy']) else '🟡' if (not c['same_dept'] and not c['busy']) else '🔴'} "
+                f"{c['name']}（{c['dept']}）"
+                + ("｜該節空堂" if not c["busy"] else "｜⚠️ 該節已有課")
+                + ("" if c["same_dept"] else "｜跨科")
+                for c in candidates
+            ]
+            pick_idx = st.selectbox(
+                "選擇代課老師：",
+                range(len(candidates)),
+                format_func=lambda i: sel_opts[i],
+                key=f"sub_pick_sel_{orig_class}_{orig_day}_{orig_period}",
+            )
+            chosen = candidates[pick_idx]
+            chosen_name = chosen["name"]
+            chosen_dept = chosen["dept"]
+            is_cross_dept = bool(orig_dept and not chosen["same_dept"])
+            is_busy = chosen["busy"]
+
+            if is_cross_dept and is_busy:
+                st.warning(
+                    f"⚠️ **跨科別警告**：**{chosen_name}** 老師屬於「**{chosen_dept}**」，與原課程科別「**{orig_dept}**」不同！"
+                )
+                st.error(
+                    f"🚫 **衝堂警告**：**{chosen_name}** 老師在 星期{orig_day} {orig_period} 已有排課！"
+                )
+                btn_label = "⚠️ 已知悉警告，仍強行選擇跨科代課"
+                force_flag = True
+            elif is_cross_dept:
+                st.warning(
+                    f"⚠️ **跨科別警告**：**{chosen_name}** 老師屬於「**{chosen_dept}**」，與原課程科別「**{orig_dept}**」不同！代課通常建議同科別老師。"
+                )
+                btn_label = "⚠️ 已知悉跨科，強行選擇這位代課"
+                force_flag = False
+            elif is_busy:
+                st.error(
+                    f"🚫 **衝堂警告**：**{chosen_name}** 老師在 星期{orig_day} {orig_period} 已有排課！"
+                )
+                btn_label = "⚠️ 已知悉衝堂，仍強行選擇這位代課"
+                force_flag = True
+            else:
+                st.success(
+                    f"✅ **{chosen_name}** 老師為同科別（{chosen_dept}）且該節空堂，可直接安排代課！"
+                )
+                btn_label = "✅ 確認選擇這位老師代課"
+                force_flag = False
+
+            if st.button(btn_label, type="primary", use_container_width=True, key=f"sub_confirm_btn_{orig_class}_{orig_day}_{orig_period}_{chosen_name}"):
+                subj_note = orig_subject
+                if is_cross_dept:
+                    subj_note = f"{orig_subject}(跨科代課)"
+                try_add_swap({
+                    "swap_type": "代課",
+                    "force_swap": force_flag,
+                    "orig_date": actual_orig_date,
+                    "orig_day": orig_day,
+                    "orig_period": orig_period,
+                    "orig_class": orig_class,
+                    "orig_subject": orig_subject,
+                    "tgt_date": actual_orig_date,
+                    "tgt_day": orig_day,
+                    "tgt_period": orig_period,
+                    "tgt_class": orig_class,
+                    "tgt_subject": subj_note,
+                    "tgt_teacher": chosen_name,
+                })
+                st.rerun()
 
 
 @st.dialog("📩 是否通知被調課老師？")
@@ -2177,7 +2539,7 @@ with tab_swap:
                     st.session_state.selected_orig_lbl = "請選擇"
                     show_swap_dialog(df_total, teacher_a, lesson_map[picked_lbl], orig_date, tgt_week_date)
 
-                st.markdown(f"#### 🗓️ **{teacher_a}** 老師 個人週課表（點選按鈕會跳出對調課視窗）")
+                st.markdown(f"#### 🗓️ **{teacher_a}** 老師 個人週課表（點選按鈕會跳出調代課視窗）")
                 st.caption("🟣 紫色：已加入清單 ⛔ 灰色：週三下午 6、7 節禁調 ⏰ 早於當下時間（點擊會跳出警告）")
 
                 view_mode = st.radio(
@@ -2563,7 +2925,7 @@ with st.expander(f"🗂️ 我的調代課紀錄與通知（{me_name}｜{me_code
         except Exception as e:
             st.warning(f"讀取『{NOTIFY_SHEET_NAME}』失敗：{e}")
 
-# ==================== 管理後台區塊（美化版；課務編輯與人事無帳號管理） ====================
+# ==================== 管理後台區塊（含「課表上傳與分析」） ====================
 if st.session_state.get("auth_role") != "教師":
     st.divider()
     role = st.session_state.get("auth_role", "人事")
@@ -2598,6 +2960,7 @@ if st.session_state.get("auth_role") != "教師":
             st.markdown(f"<div class='kpi-card'><div class='kpi-label'>💬 意見回饋數</div><div class='kpi-val'>{_fb_cnt}</div></div>", unsafe_allow_html=True)
 
         tab_names = [
+            "📤 課表上傳與分析",
             "📥 下載紀錄查詢",
             "✏️ 變更課程／授課老師",
             "📝 課表異動紀錄",
@@ -2607,6 +2970,7 @@ if st.session_state.get("auth_role") != "教師":
         ]
     elif role == "課務編輯":
         tab_names = [
+            "📤 課表上傳與分析",
             "✏️ 變更課程／授課老師",
             "📝 課表異動紀錄",
         ]
@@ -2615,6 +2979,132 @@ if st.session_state.get("auth_role") != "教師":
 
     adm_tabs = st.tabs(tab_names)
     tab_map = dict(zip(tab_names, adm_tabs))
+
+    # ---------- 課表上傳與分析（分區塊：教師、高一、高二、高三） ----------
+    if "📤 課表上傳與分析" in tab_map:
+        with tab_map["📤 課表上傳與分析"]:
+            st.markdown("#### 📤 分區上傳課表並依學年度寫入 Excel／雲端試算表")
+            st.caption("支援 `.xlsx`、`.xls`、`.csv`。上傳後系統會自動分析欄位、補上「學年度」與「來源區塊」，可一鍵寫入 Google 試算表或匯出整合 Excel。")
+
+            uc1, uc2 = st.columns([1.4, 2.6])
+            with uc1:
+                acad_year = st.text_input("學年度／學期（工作表名稱）", value="115-1", key="upload_acad_year")
+            with uc2:
+                write_mode = st.radio(
+                    "寫入 Google 試算表方式",
+                    ["覆蓋該學年度工作表（建議）", "附加在該學年度工作表後方"],
+                    horizontal=True,
+                    key="upload_write_mode",
+                )
+
+            st.markdown("##### 📂 課表分區上傳")
+            u_col_t, u_col_g1 = st.columns(2)
+            with u_col_t:
+                st.markdown("<div class='upload-block-card'><b>👨‍🏫 教師課表區塊</b></div>", unsafe_allow_html=True)
+                file_teacher = st.file_uploader(
+                    "上傳教師課表（Excel / CSV）",
+                    type=["xlsx", "xls", "csv"],
+                    key="up_teacher",
+                )
+            with u_col_g1:
+                st.markdown("<div class='upload-block-card'><b>1️⃣ 高一課表區塊</b></div>", unsafe_allow_html=True)
+                file_g1 = st.file_uploader(
+                    "上傳高一課表（Excel / CSV）",
+                    type=["xlsx", "xls", "csv"],
+                    key="up_g1",
+                )
+
+            u_col_g2, u_col_g3 = st.columns(2)
+            with u_col_g2:
+                st.markdown("<div class='upload-block-card'><b>2️⃣ 高二課表區塊</b></div>", unsafe_allow_html=True)
+                file_g2 = st.file_uploader(
+                    "上傳高二課表（Excel / CSV）",
+                    type=["xlsx", "xls", "csv"],
+                    key="up_g2",
+                )
+            with u_col_g3:
+                st.markdown("<div class='upload-block-card'><b>3️⃣ 高三課表區塊</b></div>", unsafe_allow_html=True)
+                file_g3 = st.file_uploader(
+                    "上傳高三課表（Excel / CSV）",
+                    type=["xlsx", "xls", "csv"],
+                    key="up_g3",
+                )
+
+            block_files = {
+                "教師課表": file_teacher,
+                "高一課表": file_g1,
+                "高二課表": file_g2,
+                "高三課表": file_g3,
+            }
+            parsed_blocks = {}
+            parse_errors = []
+
+            for b_name, f_obj in block_files.items():
+                if f_obj is not None:
+                    try:
+                        parsed_blocks[b_name] = parse_uploaded_timetable(f_obj, b_name, acad_year)
+                    except Exception as e:
+                        parse_errors.append(f"【{b_name}】解析失敗：{e}")
+
+            for err in parse_errors:
+                st.error(err)
+
+            if parsed_blocks:
+                st.divider()
+                st.markdown(f"#### 🔍 課表分析預覽（學年度：`{acad_year}`）")
+                m_cols = st.columns(len(parsed_blocks) + 1)
+                total_rows = 0
+                for idx, (b_name, bdf) in enumerate(parsed_blocks.items()):
+                    total_rows += len(bdf)
+                    m_cols[idx].metric(label=b_name, value=f"{len(bdf)} 筆")
+                m_cols[-1].metric(label="合計", value=f"{total_rows} 筆")
+
+                df_merged = pd.concat(list(parsed_blocks.values()), ignore_index=True)
+
+                preview_tabs = st.tabs(["全部合併預覽"] + list(parsed_blocks.keys()))
+                with preview_tabs[0]:
+                    st.dataframe(df_merged.head(100), use_container_width=True)
+                for idx, (b_name, bdf) in enumerate(parsed_blocks.items()):
+                    with preview_tabs[idx + 1]:
+                        st.dataframe(bdf.head(100), use_container_width=True)
+
+                act_c1, act_c2 = st.columns(2)
+                with act_c1:
+                    if st.button(
+                        f"☁️ 依學年度寫入 Google 試算表（課表_{acad_year}）",
+                        type="primary",
+                        use_container_width=True,
+                    ):
+                        if not acad_year.strip():
+                            st.warning("請先填寫學年度／學期！")
+                        else:
+                            try:
+                                mode_key = "replace" if "覆蓋" in write_mode else "append"
+                                with st.spinner(f"正在寫入雲端試算表「課表_{acad_year}」..."):
+                                    ws_name = write_timetable_to_gsheet_by_year(
+                                        acad_year, df_merged, mode=mode_key
+                                    )
+                                st.success(
+                                    f"✅ 已成功將 {len(df_merged)} 筆課表資料寫入 Google 試算表分頁 **`{ws_name}`**！"
+                                )
+                            except Exception as e:
+                                st.error(f"❌ 寫入 Google 試算表失敗：{e}")
+                with act_c2:
+                    try:
+                        excel_bytes = build_categorized_excel_bytes(
+                            acad_year, df_merged, parsed_blocks
+                        )
+                        st.download_button(
+                            label=f"📥 匯出整合 Excel（{acad_year}_分區課表.xlsx）",
+                            data=excel_bytes,
+                            file_name=f"{acad_year}_分區課表.xlsx",
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            use_container_width=True,
+                        )
+                    except Exception as e:
+                        st.error(f"產生 Excel 失敗：{e}")
+            else:
+                st.info("👆 請在上方任一區塊上傳課表檔案，系統將自動分析並顯示預覽。")
 
     if "📥 下載紀錄查詢" in tab_map:
         with tab_map["📥 下載紀錄查詢"]:
