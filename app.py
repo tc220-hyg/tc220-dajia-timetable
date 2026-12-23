@@ -3208,4 +3208,294 @@ if st.session_state.get("auth_role") != "教師":
                             try:
                                 mode_key = "replace" if "覆蓋" in write_mode else "append"
                                 with st.spinner(f"正在寫入雲端試算表「課表_{acad_year}」..."):
-                                    ws_name
+                                    ws_name = write_timetable_to_gsheet_by_year(
+                                        acad_year, df_merged, mode=mode_key
+                                    )
+                                st.success(
+                                    f"✅ 已成功將 {len(df_merged)} 筆課表資料寫入 Google 試算表分頁 **`{ws_name}`**！"
+                                )
+                            except Exception as e:
+                                st.error(f"❌ 寫入 Google 試算表失敗：{e}")
+                with act_c2:
+                    try:
+                        excel_bytes = build_categorized_excel_bytes(
+                            acad_year, df_merged, parsed_blocks
+                        )
+                        st.download_button(
+                            label=f"📥 匯出整合 Excel（{acad_year}_分區課表.xlsx）",
+                            data=excel_bytes,
+                            file_name=f"{acad_year}_分區課表.xlsx",
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            use_container_width=True,
+                        )
+                    except Exception as e:
+                        st.error(f"產生 Excel 失敗：{e}")
+            else:
+                st.info("👆 請在上方任一區塊上傳課表檔案，系統將自動分析並顯示預覽。")
+
+    if "📥 下載紀錄查詢" in tab_map:
+        with tab_map["📥 下載紀錄查詢"]:
+            try:
+                logs = load_download_logs()
+                if not logs:
+                    st.info("目前尚無任何下載紀錄。")
+                else:
+                    df_logs = pd.DataFrame(logs)
+                    if "裝置/瀏覽器資訊" in df_logs.columns:
+                        df_logs["裝置摘要"] = (
+                            df_logs["裝置/瀏覽器資訊"].astype(str).apply(parse_device_summary)
+                        )
+                    kw = st.text_input("關鍵字搜尋（教師姓名／IP／明細）", key="log_kw")
+                    if kw.strip():
+                        mask = (
+                            df_logs.astype(str)
+                            .apply(lambda col: col.str.contains(kw.strip(), case=False, na=False))
+                            .any(axis=1)
+                        )
+                        df_logs = df_logs[mask]
+                    df_logs = df_logs.iloc[::-1].reset_index(drop=True)
+                    st.dataframe(df_logs, use_container_width=True)
+                    csv_data = df_logs.to_csv(index=False).encode("utf-8-sig")
+                    st.download_button(
+                        "📊 一鍵匯出下載紀錄 CSV",
+                        data=csv_data,
+                        file_name=f"調代課下載紀錄_{now_tw.strftime('%Y%m%d')}.csv",
+                        mime="text/csv",
+                    )
+            except Exception as e:
+                st.warning(f"讀取『{LOG_SHEET_NAME}』失敗：{e}")
+
+    if "✏️ 變更課程／授課老師" in tab_map:
+        with tab_map["✏️ 變更課程／授課老師"]:
+            st.markdown("#### ✏️ 變更課程內容名稱與授課老師")
+            ec1, ec2, ec3 = st.columns([1.2, 1, 1])
+            with ec1:
+                ed_class = st.selectbox("選擇班級", class_list, key="ed_class")
+            with ec2:
+                ed_day = st.selectbox("選擇星期", DAYS, key="ed_day")
+            with ec3:
+                ed_period = st.selectbox("選擇節次", PERIODS, key="ed_period")
+
+            cur_df = df_total[
+                (df_total["班級名稱"] == ed_class)
+                & (df_total["星期"] == ed_day)
+                & (df_total["節次"] == ed_period)
+            ]
+            if len(cur_df) == 0:
+                st.info("該時段目前無排課資料。")
+            else:
+                cur_row = cur_df.iloc[0]
+                st.caption(
+                    f"目前資料：**科目**：{cur_row['科目']} ｜ "
+                    f"**授課老師**：{cur_row['教師姓名']} ｜ "
+                    f"**教室/備註**：{cur_row.get('教室/備註', '')}"
+                )
+                all_teachers_list = sorted(
+                    [t for t in df_total["教師姓名"].unique() if t and t != "(無指定教師/跑班)"]
+                )
+                default_t_idx = (
+                    all_teachers_list.index(cur_row["教師姓名"])
+                    if cur_row["教師姓名"] in all_teachers_list
+                    else 0
+                )
+
+                nc1, nc2, nc3 = st.columns([1.4, 1.4, 1.2])
+                with nc1:
+                    new_subj = st.text_input("新課程內容（科目名稱）", value=cur_row["科目"], key=f"ns_{ed_class}_{ed_day}_{ed_period}")
+                with nc2:
+                    new_t = st.selectbox("新授課老師", all_teachers_list, index=default_t_idx, key=f"nt_{ed_class}_{ed_day}_{ed_period}")
+                with nc3:
+                    new_room = st.text_input("教室/備註", value=cur_row.get("教室/備註", ""), key=f"nr_{ed_class}_{ed_day}_{ed_period}")
+
+                if st.button("💾 儲存變更並同步課表", type="primary"):
+                    try:
+                        with st.spinner("正在寫入主課表並記錄異動..."):
+                            update_timetable_cell(
+                                ed_class, ed_day, ed_period,
+                                new_subj, new_t, new_room, user_now,
+                            )
+                        st.success(f"✅ 已更新 {ed_class} 星期{ed_day} {ed_period}：{new_subj}（{new_t}）！")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"更新失敗：{e}")
+
+    if "📝 課表異動紀錄" in tab_map:
+        with tab_map["📝 課表異動紀錄"]:
+            try:
+                a_logs = load_audit_logs()
+                if not a_logs:
+                    st.info("目前尚無任何課表異動紀錄。")
+                else:
+                    df_al = pd.DataFrame(a_logs)
+                    if role == "課務編輯":
+                        scope = st.radio("檢視範圍", ["只看我的異動", "查看全校異動"], horizontal=True)
+                        if scope == "只看我的異動" and "操作者" in df_al.columns:
+                            df_al = df_al[df_al["操作者"] == user_now]
+                    st.dataframe(df_al.iloc[::-1].reset_index(drop=True), use_container_width=True)
+            except Exception as e:
+                st.warning(f"讀取『{AUDIT_SHEET_NAME}』失敗：{e}")
+
+    if "⚙️ 系統功能開關" in tab_map:
+        with tab_map["⚙️ 系統功能開關"]:
+            st.caption("切換開關後按「儲存設定」，所有使用者將在 15 秒內同步生效。")
+            new_swap = st.toggle("啟用「調代課查詢及出單」", value=sys_flags["enable_swap"])
+            new_teacher = st.toggle("啟用「各科教師課表查詢」", value=sys_flags["enable_teacher_query"])
+            new_class = st.toggle("啟用「各班級課表查詢」", value=sys_flags["enable_class_query"])
+            if st.button("💾 儲存功能開關設定", type="primary"):
+                try:
+                    ws_cfg = get_gsheet_workbook().worksheet(CONFIG_SHEET_NAME)
+                    ws_cfg.clear()
+                    ws_cfg.append_rows([
+                        ["設定鍵", "設定值", "說明"],
+                        ["enable_swap", "ON" if new_swap else "OFF", "調代課查詢及出單"],
+                        ["enable_teacher_query", "ON" if new_teacher else "OFF", "各科教師課表查詢"],
+                        ["enable_class_query", "ON" if new_class else "OFF", "各班級課表查詢"],
+                    ])
+                    load_system_flags.clear()
+                    st.success("✅ 功能開關已更新！")
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"寫入『{CONFIG_SHEET_NAME}』失敗：{e}")
+
+    if "👥 帳號管理" in tab_map:
+        with tab_map["👥 帳號管理"]:
+            if st.session_state.acc_alert:
+                lv, msg = st.session_state.acc_alert
+                if lv == "success":
+                    st.success(msg)
+                elif lv == "warning":
+                    st.warning(msg)
+                else:
+                    st.error(msg)
+                st.session_state.acc_alert = None
+
+            st.markdown("#### 新增帳號（密碼將以明碼直接寫入雲端試算表）")
+            ac1, ac2, ac3, ac4 = st.columns([1.2, 1.2, 1.2, 1.2])
+            with ac1:
+                new_acc_u = st.text_input("新帳號", key="new_acc_u")
+            with ac2:
+                new_acc_p = st.text_input("密碼", type="password", key="new_acc_p")
+            with ac3:
+                new_acc_n = st.text_input("姓名/職稱", key="new_acc_n")
+            with ac4:
+                new_acc_r = st.selectbox("角色", ["人事", "課務編輯", "最高管理員", "教師"], key="new_acc_r")
+            if st.button("➕ 新增帳號", type="primary"):
+                if not new_acc_u.strip() or not new_acc_p.strip():
+                    st.warning("⚠️ 請填寫「帳號」與「密碼」。")
+                else:
+                    try:
+                        ws_acc = get_or_create_worksheet(get_gsheet_workbook(), ACCOUNT_SHEET_NAME, ACCOUNT_HEADERS)
+                        ws_acc.append_row([
+                            new_acc_u.strip(), new_acc_p.strip(), new_acc_n.strip(),
+                            new_acc_r, now_tw.strftime("%Y/%m/%d %H:%M"),
+                        ])
+                        load_hr_accounts.clear()
+                        st.session_state.acc_alert = (
+                            "success",
+                            f"✅ 已成功建立帳號：{new_acc_u.strip()}｜角色：{new_acc_r}",
+                        )
+                        st.rerun()
+                    except Exception as e:
+                        st.session_state.acc_alert = ("error", f"❌ 寫入失敗：{e}")
+                        st.rerun()
+
+            try:
+                accs = load_hr_accounts()
+                if accs:
+                    st.markdown("#### 現有帳號清單")
+                    df_acc_show = pd.DataFrame(accs)
+                    show_cols = [c for c in ["帳號", "密碼", "姓名", "角色", "建立時間"] if c in df_acc_show.columns]
+                    st.dataframe(df_acc_show[show_cols], use_container_width=True)
+
+                    del_list = [str(r.get("帳號", "")).strip() for r in accs if str(r.get("帳號", "")).strip()]
+                    if del_list:
+                        dc1, dc2 = st.columns([2, 1])
+                        with dc1:
+                            del_target = st.selectbox("選擇要刪除的帳號", del_list, key="del_acc_sel")
+                        with dc2:
+                            st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
+                            if st.button("🗑️ 刪除此帳號", use_container_width=True):
+                                ws_acc = get_gsheet_workbook().worksheet(ACCOUNT_SHEET_NAME)
+                                all_rows = ws_acc.get_all_values()
+                                deleted = False
+                                for r_i, row in enumerate(all_rows[1:], start=2):
+                                    if row and row[0].strip() == del_target:
+                                        ws_acc.delete_rows(r_i)
+                                        deleted = True
+                                        break
+                                load_hr_accounts.clear()
+                                st.session_state.acc_alert = (
+                                    ("success", f"🗑️ 已成功刪除帳號：{del_target}")
+                                    if deleted
+                                    else ("warning", f"⚠️ 找不到帳號：{del_target}")
+                                )
+                                st.rerun()
+            except Exception as e:
+                st.warning(f"讀取『{ACCOUNT_SHEET_NAME}』失敗：{e}")
+
+    if "💬 意見回饋" in tab_map:
+        with tab_map["💬 意見回饋"]:
+            try:
+                fbs = load_feedbacks()
+                if not fbs:
+                    st.info("目前尚無任何意見回饋。")
+                else:
+                    df_fb = pd.DataFrame(fbs).iloc[::-1].reset_index(drop=True)
+                    st.dataframe(df_fb, use_container_width=True)
+                    csv_fb = df_fb.to_csv(index=False).encode("utf-8-sig")
+                    st.download_button(
+                        "📊 匯出意見回饋 CSV",
+                        data=csv_fb,
+                        file_name=f"系統意見回饋_{now_tw.strftime('%Y%m%d')}.csv",
+                        mime="text/csv",
+                    )
+            except Exception as e:
+                st.warning(f"讀取『{FEEDBACK_SHEET_NAME}』失敗：{e}")
+
+# ---------- 意見回饋／問題回報區 ----------
+st.divider()
+with st.expander("💬 意見回饋／使用遇到問題？點此留言給我"):
+    _n = st.session_state.get("auth_name", "").strip()
+    _u = st.session_state.get("auth_user", "").strip()
+    default_fb_name = f"{_n} ({_u})" if _n else _u
+
+    with st.form("feedback_form", clear_on_submit=True):
+        fc1, fc2 = st.columns([1.2, 1.2])
+        with fc1:
+            fb_user = st.text_input("姓名／職編（選填，不填則為匿名）", value=default_fb_name)
+        with fc2:
+            fb_cat = st.selectbox(
+                "問題分類",
+                ["操作問題", "課表資料有誤", "調代課功能問題", "帳號／密碼問題", "功能建議", "其他"],
+            )
+        fb_msg = st.text_area(
+            "請描述您遇到的困難或建議",
+            placeholder="例如：某班級星期二的課表老師名稱不對、下載 Word 時出現問題...",
+            height=110,
+        )
+        fb_submit = st.form_submit_button("📤 送出意見", type="primary")
+        if fb_submit:
+            if not fb_msg.strip():
+                st.warning("⚠️ 請先輸入您的意見或問題描述再送出。")
+            else:
+                try:
+                    submit_feedback(fb_user, fb_cat, fb_msg)
+                    st.success("✅ 感謝您的回饋！留言已送出，我會盡快查看並處理。")
+                except Exception as e:
+                    st.error(f"❌ 送出失敗：{e}")
+
+# ---------- 頁面底部警語與創作者聯絡資訊 ----------
+st.markdown(
+    """
+    <div class='footer-warning'>
+        ⚠️ 調代課僅供參考，正式課務與規定仍依教學組為準。<br>
+        <span style='font-size:0.92em;font-weight:500;'>
+            💡 本系統由衛生組基於資訊興趣開發，方便同仁輔助使用，非教學組官方系統。
+        </span>
+    </div>
+    <div class='footer-credit'>
+        創作者：<strong>余鼎元</strong> ｜ 有問題可以跟我聯絡：<a href='mailto:t1112@djsh.tc.edu.tw'>t1112@djsh.tc.edu.tw</a>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
