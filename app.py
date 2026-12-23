@@ -215,6 +215,17 @@ def apply_dialog_theme_force():
                     el.style.setProperty('-webkit-text-fill-color', DTXT, 'important');
                     el.style.setProperty('border-color', DBDR, 'important');
                 }});
+                // 彈窗內一般文字（班級、代課時段、勾選框、搜尋標籤、下載通知確認文字）強制純白/純黑
+                const dlgRoots = 'div[role="dialog"], div[data-testid="stDialog"], div[data-testid="stModal"], dialog';
+                doc.querySelectorAll(dlgRoots).forEach(root => {{
+                    root.querySelectorAll('h1, h2, h3, h4, h5, h6, p, span, label, small, strong, b, div[data-testid="stCaptionContainer"] *, div[data-testid="stCheckbox"] label *, div[data-testid="stWidgetLabel"] *, div[data-testid="stMarkdownContainer"] *').forEach(el => {{
+                    if (el.closest('div[data-testid="stAlert"]') || el.closest('.tt-green') || el.closest('.tt-red') || el.closest('.tt-blue') || el.closest('.tt-done') || el.closest('.tt-warn') || el.closest('.tt-banned')) {{
+                        return;
+                    }}
+                        el.style.setProperty('color', DTXT, 'important');
+                        el.style.setProperty('-webkit-text-fill-color', DTXT, 'important');
+                    }});
+                }});
                 // 彈窗內的警告框 (st.error/warning/success/info) 強制深黑字
                 doc.querySelectorAll('div[role="dialog"] div[data-testid="stAlert"] *').forEach(el => {{
                     el.style.setProperty('color', '#111827', 'important');
@@ -1406,6 +1417,15 @@ st.markdown(
         -webkit-text-fill-color: {text_main} !important;
         border-color: {border_col} !important;
     }}
+    /* 側邊欄登入輸入框強制白底純黑字，避免任何主題/自動填入造成白底白字 */
+    section[data-testid="stSidebar"] div[data-testid="stTextInput"] input,
+    section[data-testid="stSidebar"] div[data-baseweb="input"],
+    section[data-testid="stSidebar"] div[data-baseweb="base-input"] {{
+        background-color: #ffffff !important;
+        color: #111827 !important;
+        -webkit-text-fill-color: #111827 !important;
+        border-color: #cbd5e1 !important;
+    }}
     div[data-baseweb="select"],
     div[data-baseweb="select"] > div,
     div[data-baseweb="select"] > div > div,
@@ -2479,9 +2499,13 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
             f"⛔ 注意：原課程（星期三 {orig_period}）屬於**禮拜三下午第 6、7 節禁調時段**，如仍需調整請使用下方「強行調課」按鈕。"
         )
 
+    _dlg_txt_c = "#ffffff" if "深色" in st.session_state.get("theme_mode", "淺色") else "#111827"
     st.markdown(
-        f"#### 班級：**{orig_class}**　｜　原課程：**{actual_orig_date.month}/{actual_orig_date.day} (星期{orig_day}) {orig_period} {orig_subject}**"
-        + (f"　｜　科別：**{orig_dept}**" if orig_dept else "")
+        f"<div style='color:{_dlg_txt_c} !important; font-size:1.15em; font-weight:700; margin-bottom:8px;'>"
+        f"班級：<b>{html.escape(orig_class)}</b>　｜　原課程：<b>{actual_orig_date.month}/{actual_orig_date.day} (星期{html.escape(orig_day)}) {html.escape(orig_period)} {html.escape(orig_subject)}</b>"
+        + (f"　｜　科別：<b>{html.escape(orig_dept)}</b>" if orig_dept else "")
+        + "</div>",
+        unsafe_allow_html=True,
     )
 
     mode_key = f"dlg_mode_btn_{orig_class}_{orig_day}_{orig_period}"
@@ -2662,10 +2686,13 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
                                         st.rerun()
 
     else:
-        st.caption(
-            f"代課時段：**{actual_orig_date.month}/{actual_orig_date.day} (星期{orig_day}) {orig_period}**　｜　"
-            f"班級：**{orig_class}**　｜　科目：**{orig_subject}**"
-            + (f"（原科別：**{orig_dept}**）" if orig_dept else "")
+        st.markdown(
+            f"<div style='color:{_dlg_txt_c} !important; font-size:0.98em; font-weight:600; margin:6px 0 10px 0;'>"
+            f"代課時段：<b>{actual_orig_date.month}/{actual_orig_date.day} (星期{html.escape(orig_day)}) {html.escape(orig_period)}</b>　｜　"
+            f"班級：<b>{html.escape(orig_class)}</b>　｜　科目：<b>{html.escape(orig_subject)}</b>"
+            + (f"（原科別：<b>{html.escape(orig_dept)}</b>）" if orig_dept else "")
+            + "</div>",
+            unsafe_allow_html=True,
         )
 
         sub_c1, sub_c2 = st.columns([1.4, 2])
