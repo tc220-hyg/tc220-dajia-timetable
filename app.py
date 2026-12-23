@@ -28,6 +28,11 @@ LOG_SHEET_NAME = "下載紀錄"
 CONFIG_SHEET_NAME = "系統設定"
 ACCOUNT_SHEET_NAME = "人事帳號"
 AUDIT_SHEET_NAME = "課表異動紀錄"
+
+LOG_HEADERS = [
+    "時間", "動作", "教師姓名", "假別", "節數",
+    "起日", "迄日", "調代課明細", "來源IP", "裝置/瀏覽器資訊",
+]
 # ====================================
 
 PERIODS = [
@@ -202,14 +207,51 @@ def load_system_flags():
 
 @st.cache_data(ttl=15)
 def load_download_logs():
+    """安全讀取『下載紀錄』，自動相容無標題列或標題列被刪除的情況。"""
     ws = get_gsheet_workbook().worksheet(LOG_SHEET_NAME)
-    return ws.get_all_records()
+    all_rows = ws.get_all_values()
+    if not all_rows:
+        return []
+    first_row = [c.strip() for c in all_rows[0]]
+    if "時間" in first_row and "教師姓名" in first_row:
+        headers = first_row
+        data_rows = all_rows[1:]
+    else:
+        headers = LOG_HEADERS
+        data_rows = all_rows
+
+    records = []
+    for r in data_rows:
+        if not any(cell.strip() for cell in r):
+            continue
+        padded = r + [""] * max(0, len(headers) - len(r))
+        records.append({headers[i]: padded[i] for i in range(len(headers))})
+    return records
 
 
 @st.cache_data(ttl=15)
 def load_hr_accounts():
     ws = get_gsheet_workbook().worksheet(ACCOUNT_SHEET_NAME)
     return ws.get_all_records()
+
+
+def upsert_user_password(
+    user_code: str, new_raw_pwd: str, user_name: str = "", default_role: str = "教師"
+):
+    """新增或更新使用者密碼（SHA-256 雜湊）到『人事帳號』工作表。"""
+    sh = get_gsheet_workbook()
+    ws_acc = sh.worksheet(ACCOUNT_SHEET_NAME)
+    all_rows = ws_acc.get_all_values()
+    new_hash = hash_password(new_raw_pwd)
+    now_str = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M")
+
+    for r_i, row in enumerate(all_rows[1:], start=2):
+        if row and row[0].strip() == user_code.strip():
+            ws_acc.update_cell(r_i, 2, new_hash)
+            load_hr_accounts.clear()
+            return
+    ws_acc.append_row([user_code.strip(), new_hash, user_name.strip(), default_role, now_str])
+    load_hr_accounts.clear()
 
 
 @st.cache_data(ttl=15)
@@ -279,7 +321,73 @@ def update_timetable_cell(
     load_timetable_from_gsheet.clear()
 
 
-# ---------- 側邊欄：字體自訂 + 管理後台登入 ----------
+def clean_teacher_name(name: str) -> str:
+    s = str(name).strip()
+    s = re.sub(r"^A(?=\s*[\u4e00-\u9fff])", "", s).strip()
+    return s
+
+
+def calc_date_in_week(ref_date: date, target_day_char: str) -> date:
+    target_weekday = DAY_TO_NUM.get(target_day_char, ref_date.weekday())
+    monday = ref_date - timedelta(days=ref_date.weekday())
+    return monday + timedelta(days=target_weekday)
+
+
+def is_wed_afternoon_banned(day_char: str, period_str: str) -> bool:
+    return day_char == "三" and period_str in ("第六節", "第七節")
+
+
+def is_lesson_in_past(lesson_date: date, period_str: str) -> bool:
+    now_dt = datetime.now(TW_TZ)
+    start_t = PERIOD_START_TIME.get(period_str, time(8, 0))
+    lesson_dt = datetime.combine(lesson_date, start_t, tzinfo=TW_TZ)
+    return lesson_dt < now_dt
+
+
+def sort_swap_items(items: list) -> list:
+    return sorted(
+        items,
+        key=lambda it: (
+            it["orig_date"],
+            PERIOD_TO_NUM.get(it["orig_period"], 99),
+        ),
+    )
+
+
+@st.cache_data(ttl=300)
+def load_timetable_from_gsheet(sheet_id: str, gid: str):
+    csv_url = (
+        f"https://docs.google.com/spreadsheets/d/{sheet_id}/export"
+        f"?format=csv&gid={gid}"
+    )
+    df = pd.read_csv(csv_url)
+    df.columns = [
+        str(c).replace("\ufeff", "").replace("\n", "").strip()
+        for c in df.columns
+    ]
+    for col in df.columns:
+        df[col] = df[col].fillna("").astype(str).str.strip()
+    if "教師姓名" in df.columns:
+        df["教師姓名"] = df["教師姓名"].apply(clean_teacher_name)
+    return df
+
+
+# ---------- 先讀取課表資料（側邊欄登入驗證職編時需要用到） ----------
+try:
+    df_total = load_timetable_from_gsheet(SHEET_ID, SHEET_GID)
+except Exception as e:
+    st.error("無法讀取 Google 雲端試算表！請確認 SHEET_ID 與「知道連結的任何人均可檢視」權限。")
+    st.code(str(e))
+    st.stop()
+
+if "教師姓名" not in df_total.columns:
+    st.error("找不到「教師姓名」欄位！實際抓到的欄位：")
+    st.write(list(df_total.columns))
+    st.stop()
+
+sys_flags = load_system_flags()
+
+# ---------- 側邊欄：字體自訂 + 登入（老師職編／管理後台） ----------
 with st.sidebar:
     st.header("🎨 顯示設定")
     font_choice = st.selectbox(
@@ -295,41 +403,94 @@ with st.sidebar:
     )
 
     st.divider()
-    with st.expander("🔐 管理後台（最高權限／課務編輯／人事）"):
+    with st.expander("🔐 登入（老師職編／管理後台）"):
         if not st.session_state.get("auth_user"):
-            in_user = st.text_input("帳號", key="login_user")
-            in_pwd = st.text_input("密碼", type="password", key="login_pwd")
+            in_user = st.text_input("帳號（老師請輸入職編／教師代碼）", key="login_user")
+            in_pwd = st.text_input("密碼（預設與職編相同）", type="password", key="login_pwd")
             if st.button("登入", use_container_width=True):
+                u = in_user.strip()
+                p = in_pwd.strip()
                 admin_u = st.secrets.get("ADMIN_USERNAME", "t1112")
                 admin_p = st.secrets.get("ADMIN_PASSWORD", "841020")
-                if in_user.strip() == admin_u and in_pwd.strip() == admin_p:
-                    st.session_state.auth_user = in_user.strip()
+
+                if u == admin_u and p == admin_p:
+                    st.session_state.auth_user = u
                     st.session_state.auth_role = "最高管理員"
                     st.rerun()
                 else:
+                    matched = []
+                    user_exists_in_sheet = False
                     try:
                         accs = load_hr_accounts()
-                        in_hash = hash_password(in_pwd)
-                        matched = [
-                            r
-                            for r in accs
-                            if str(r.get("帳號", "")).strip() == in_user.strip()
-                            and str(r.get("密碼", "")).strip() in (in_pwd.strip(), in_hash)
-                        ]
-                        if matched:
-                            st.session_state.auth_user = in_user.strip()
-                            st.session_state.auth_role = str(
-                                matched[0].get("角色", "人事")
-                            ).strip()
+                        in_hash = hash_password(p)
+                        for r in accs:
+                            if str(r.get("帳號", "")).strip() == u:
+                                user_exists_in_sheet = True
+                                if str(r.get("密碼", "")).strip() in (p, in_hash):
+                                    matched.append(r)
+                    except Exception:
+                        pass
+
+                    if matched:
+                        st.session_state.auth_user = u
+                        st.session_state.auth_role = str(
+                            matched[0].get("角色", "人事")
+                        ).strip()
+                        st.rerun()
+                    elif not user_exists_in_sheet and "教師代碼" in df_total.columns:
+                        t_match = df_total[df_total["教師代碼"].str.strip() == u]
+                        if len(t_match) > 0 and p == u:
+                            st.session_state.auth_user = u
+                            st.session_state.auth_role = "教師"
                             st.rerun()
                         else:
-                            st.error("帳號或密碼錯誤")
-                    except Exception:
-                        st.error("帳號或密碼錯誤（或尚未建立『人事帳號』工作表）")
+                            st.error("職編或密碼錯誤")
+                    else:
+                        st.error("帳號或密碼錯誤")
+
+            with st.popover("❓ 忘記密碼"):
+                st.caption("請輸入您的「職編」與「姓名」驗證，驗證成功將重設密碼為預設值（與職編相同）。")
+                fp_code = st.text_input("職編（教師代碼）", key="fp_code")
+                fp_name = st.text_input("教師姓名", key="fp_name")
+                if st.button("🔄 重設為預設密碼", key="fp_btn", use_container_width=True):
+                    c_val, n_val = fp_code.strip(), fp_name.strip()
+                    if not c_val or not n_val:
+                        st.warning("請填寫職編與姓名。")
+                    elif "教師代碼" in df_total.columns:
+                        check = df_total[
+                            (df_total["教師代碼"].str.strip() == c_val)
+                            & (df_total["教師姓名"].str.strip() == n_val)
+                        ]
+                        if len(check) > 0:
+                            try:
+                                upsert_user_password(c_val, c_val, n_val, "教師")
+                                st.success("✅ 已將密碼重設為您的職編！請重新登入。")
+                            except Exception as e:
+                                st.error(f"重設失敗：{e}")
+                        else:
+                            st.error("職編與姓名不符，請確認後再試。")
         else:
             st.success(
                 f"已登入：**{st.session_state.auth_user}**（{st.session_state.auth_role}）"
             )
+            with st.popover("🔑 修改密碼"):
+                ch_p1 = st.text_input("新密碼", type="password", key="ch_p1")
+                ch_p2 = st.text_input("再次輸入新密碼", type="password", key="ch_p2")
+                if st.button("儲存新密碼", use_container_width=True):
+                    if not ch_p1.strip():
+                        st.warning("密碼不可為空。")
+                    elif ch_p1 != ch_p2:
+                        st.error("兩次輸入的密碼不一致。")
+                    else:
+                        try:
+                            upsert_user_password(
+                                st.session_state.auth_user,
+                                ch_p1.strip(),
+                                default_role=st.session_state.auth_role,
+                            )
+                            st.success("✅ 密碼已更新！")
+                        except Exception as e:
+                            st.error(f"更新失敗：{e}")
             if st.button("登出", use_container_width=True):
                 st.session_state.pop("auth_user", None)
                 st.session_state.pop("auth_role", None)
@@ -665,57 +826,6 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
-
-
-def clean_teacher_name(name: str) -> str:
-    s = str(name).strip()
-    s = re.sub(r"^A(?=\s*[\u4e00-\u9fff])", "", s).strip()
-    return s
-
-
-def calc_date_in_week(ref_date: date, target_day_char: str) -> date:
-    target_weekday = DAY_TO_NUM.get(target_day_char, ref_date.weekday())
-    monday = ref_date - timedelta(days=ref_date.weekday())
-    return monday + timedelta(days=target_weekday)
-
-
-def is_wed_afternoon_banned(day_char: str, period_str: str) -> bool:
-    return day_char == "三" and period_str in ("第六節", "第七節")
-
-
-def is_lesson_in_past(lesson_date: date, period_str: str) -> bool:
-    now_dt = datetime.now(TW_TZ)
-    start_t = PERIOD_START_TIME.get(period_str, time(8, 0))
-    lesson_dt = datetime.combine(lesson_date, start_t, tzinfo=TW_TZ)
-    return lesson_dt < now_dt
-
-
-def sort_swap_items(items: list) -> list:
-    return sorted(
-        items,
-        key=lambda it: (
-            it["orig_date"],
-            PERIOD_TO_NUM.get(it["orig_period"], 99),
-        ),
-    )
-
-
-@st.cache_data(ttl=300)
-def load_timetable_from_gsheet(sheet_id: str, gid: str):
-    csv_url = (
-        f"https://docs.google.com/spreadsheets/d/{sheet_id}/export"
-        f"?format=csv&gid={gid}"
-    )
-    df = pd.read_csv(csv_url)
-    df.columns = [
-        str(c).replace("\ufeff", "").replace("\n", "").strip()
-        for c in df.columns
-    ]
-    for col in df.columns:
-        df[col] = df[col].fillna("").astype(str).str.strip()
-    if "教師姓名" in df.columns:
-        df["教師姓名"] = df["教師姓名"].apply(clean_teacher_name)
-    return df
 
 
 def resolve_teacher_title(raw_title: str) -> str:
@@ -1250,21 +1360,6 @@ def build_printable_html(
     </html>
     """
 
-
-# ---------- 讀取課表資料與功能開關 ----------
-try:
-    df_total = load_timetable_from_gsheet(SHEET_ID, SHEET_GID)
-except Exception as e:
-    st.error("無法讀取 Google 雲端試算表！請確認 SHEET_ID 與「知道連結的任何人均可檢視」權限。")
-    st.code(str(e))
-    st.stop()
-
-if "教師姓名" not in df_total.columns:
-    st.error("找不到「教師姓名」欄位！實際抓到的欄位：")
-    st.write(list(df_total.columns))
-    st.stop()
-
-sys_flags = load_system_flags()
 
 # ---------- 初始化 Session State ----------
 if "swap_cart" not in st.session_state:
@@ -1952,8 +2047,8 @@ with tab_class:
             unsafe_allow_html=True,
         )
 
-# ==================== 管理後台區塊（依 3 級角色分流） ====================
-if st.session_state.get("auth_user"):
+# ==================== 管理後台區塊（依角色分流） ====================
+if st.session_state.get("auth_user") and st.session_state.get("auth_role") != "教師":
     st.divider()
     role = st.session_state.get("auth_role", "人事")
     user_now = st.session_state.get("auth_user", "")
@@ -1988,15 +2083,17 @@ if st.session_state.get("auth_user"):
                 else:
                     df_logs = pd.DataFrame(logs)
                     if "裝置/瀏覽器資訊" in df_logs.columns:
-                        df_logs["裝置摘要"] = df_logs["裝置/瀏覽器資訊"].astype(str).apply(parse_device_summary)
-                    # 篩選列
-                    fc_k, fc_r = st.columns([2, 1])
-                    with fc_k:
-                        kw = st.text_input("關鍵字搜尋（教師姓名／IP／明細）", key="log_kw")
+                        df_logs["裝置摘要"] = (
+                            df_logs["裝置/瀏覽器資訊"].astype(str).apply(parse_device_summary)
+                        )
+                    kw = st.text_input("關鍵字搜尋（教師姓名／IP／明細）", key="log_kw")
                     if kw.strip():
-                        mask = df_logs.astype(str).apply(lambda col: col.str.contains(kw.strip(), case=False, na=False)).any(axis=1)
+                        mask = (
+                            df_logs.astype(str)
+                            .apply(lambda col: col.str.contains(kw.strip(), case=False, na=False))
+                            .any(axis=1)
+                        )
                         df_logs = df_logs[mask]
-                    # 最新在最上面
                     df_logs = df_logs.iloc[::-1].reset_index(drop=True)
                     st.dataframe(df_logs, use_container_width=True)
                     csv_data = df_logs.to_csv(index=False).encode("utf-8-sig")
@@ -2118,7 +2215,7 @@ if st.session_state.get("auth_user"):
             with ac3:
                 new_acc_n = st.text_input("姓名/職稱", key="new_acc_n")
             with ac4:
-                new_acc_r = st.selectbox("角色", ["人事", "課務編輯", "最高管理員"], key="new_acc_r")
+                new_acc_r = st.selectbox("角色", ["人事", "課務編輯", "最高管理員", "教師"], key="new_acc_r")
             if st.button("➕ 新增帳號"):
                 if not new_acc_u.strip() or not new_acc_p.strip():
                     st.warning("請填寫帳號與密碼。")
