@@ -111,6 +111,42 @@ def parse_device_summary(ua: str) -> str:
     return f"{os_name} / {browser}"
 
 
+# ---------- 登入錯誤鎖定機制（5分鐘內錯3次鎖定 5 -> 15 -> 45... 分鐘） ----------
+def get_login_lock_remaining(acct_key: str) -> int:
+    state = st.session_state.login_guard.get(acct_key.lower())
+    if not state:
+        return 0
+    lock_until = state.get("lock_until", 0)
+    if lock_until:
+        now_ts = datetime.now(TW_TZ).timestamp()
+        if now_ts < lock_until:
+            return int(lock_until - now_ts) + 1
+    return 0
+
+
+def record_login_failure(acct_key: str) -> str:
+    k = acct_key.lower()
+    now_ts = datetime.now(TW_TZ).timestamp()
+    state = st.session_state.login_guard.setdefault(
+        k, {"fails": [], "lock_level": 0, "lock_until": 0}
+    )
+    state["fails"] = [t for t in state["fails"] if now_ts - t <= 300]
+    state["fails"].append(now_ts)
+
+    if len(state["fails"]) >= 3:
+        state["lock_level"] += 1
+        lock_mins = 5 * (3 ** (state["lock_level"] - 1))  # 5, 15, 45, 135...
+        state["lock_until"] = now_ts + lock_mins * 60
+        state["fails"] = []
+        return f"🔒 帳號「{acct_key}」5 分鐘內已連續登入錯誤 3 次，已鎖定 {lock_mins} 分鐘，請稍後再試！"
+    left = 3 - len(state["fails"])
+    return f"（5 分鐘內再錯誤 {left} 次將鎖定帳號）"
+
+
+def clear_login_failure(acct_key: str):
+    st.session_state.login_guard.pop(acct_key.lower(), None)
+
+
 # ---------- Google 試算表輔助函數 ----------
 def get_gsheet_workbook():
     scopes = ["https://www.googleapis.com/auth/spreadsheets"]
@@ -122,7 +158,6 @@ def get_gsheet_workbook():
 
 
 def get_or_create_worksheet(sh, title: str, headers: list):
-    """取得指定工作表；若不存在則自動建立並補上標題列。"""
     try:
         return sh.worksheet(title)
     except gspread.WorksheetNotFound:
@@ -174,7 +209,6 @@ def find_teacher_code_by_name(df_all: pd.DataFrame, teacher_name: str) -> str:
 
 
 def send_swap_notifications(sh, applicant_name: str, items: list, df_all: pd.DataFrame):
-    """將調課明細傳送通知給被調課的老師，並一併通知所有『課務編輯』帳號。"""
     now_str = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M:%S")
     rows_to_add = []
     for it in items:
@@ -196,7 +230,6 @@ def send_swap_notifications(sh, applicant_name: str, items: list, df_all: pd.Dat
             orig_desc, tgt_desc, swap_kind, "已通知",
         ])
 
-    # 一併傳送通知給所有「課務編輯」帳號
     try:
         accs = load_hr_accounts()
         cur_summary = format_swap_summary(items)
@@ -245,7 +278,6 @@ def load_swap_notifications():
 
 
 def update_notification_status(notify_time: str, tgt_code: str, orig_desc: str, new_status: str):
-    """更新『調課通知』中的單筆狀態（例如：已確認）。"""
     sh = get_gsheet_workbook()
     ws = sh.worksheet(NOTIFY_SHEET_NAME)
     all_rows = ws.get_all_values()
@@ -267,7 +299,6 @@ def update_notification_status(notify_time: str, tgt_code: str, orig_desc: str, 
 
 
 def delete_swap_notification(notify_time: str, tgt_code: str, orig_desc: str):
-    """僅從『調課通知』刪除該筆通知，絕不影響『調代課紀錄』與『下載紀錄』。"""
     sh = get_gsheet_workbook()
     ws = sh.worksheet(NOTIFY_SHEET_NAME)
     all_rows = ws.get_all_values()
@@ -297,7 +328,6 @@ def log_download_event(
     items: list,
     notify: bool = False,
 ):
-    """將下載/列印紀錄寫入『下載紀錄』與個人『調代課紀錄』（含來源IP與裝置），並依 notify 決定是否通知對方與課務編輯。"""
     now_str = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M:%S")
     ip, ua = get_client_info()
     dev_summary = parse_device_summary(ua)
@@ -338,7 +368,6 @@ def save_teacher_swap_record(
     items: list,
     df_all: pd.DataFrame,
 ):
-    """手動將老師目前的調代課清單儲存到個人紀錄（含來源IP與裝置），並通知被調課老師與課務編輯。"""
     sh = get_gsheet_workbook()
     ws_t = get_or_create_worksheet(sh, TEACHER_SWAP_LOG_SHEET, TEACHER_SWAP_HEADERS)
     now_str = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M:%S")
@@ -651,13 +680,23 @@ for k, v in {
     "pwd_alert": None,
     "selected_orig_lbl": "請選擇",
     "last_teacher_a": "請選擇",
+    "login_guard": {},
 }.items():
     if k not in st.session_state:
         st.session_state[k] = v
 
-# ---------- 側邊欄：字體自訂 + 登入 + 個人調代課紀錄簡易呈現 ----------
+# ---------- 側邊欄：主題切換 + 字體自訂 + 登入 + 個人調代課紀錄 ----------
 with st.sidebar:
     st.header("🎨 顯示設定")
+    theme_mode = st.radio(
+        "介面主題",
+        ["☀️ 淺色模式", "🌙 深色模式"],
+        horizontal=True,
+        index=0,
+        key="theme_mode",
+    )
+    is_dark = "深色" in theme_mode
+
     font_choice = st.selectbox(
         "網頁字型",
         ["系統預設黑體", "微軟正黑體", "標楷體", "新細明體"],
@@ -686,69 +725,84 @@ with st.sidebar:
             if st.button("登入", use_container_width=True):
                 u = in_user.strip()
                 p = in_pwd.strip()
-                admin_u = st.secrets.get("ADMIN_USERNAME", "t1112")
-                admin_p = st.secrets.get("ADMIN_PASSWORD", "841020")
-
-                if u == admin_u and p == admin_p:
-                    st.session_state.auth_user = u
-                    st.session_state.auth_name = "最高管理員"
-                    st.session_state.auth_role = "最高管理員"
-                    st.rerun()
+                if not u:
+                    st.warning("請輸入帳號。")
                 else:
-                    matched = []
-                    user_exists_in_sheet = False
-                    sheet_err = None
-                    try:
-                        accs = load_hr_accounts()
-                        in_hash = hash_password(p)
-                        for r in accs:
-                            if str(r.get("帳號", "")).strip().lower() == u.lower():
-                                user_exists_in_sheet = True
-                                stored_p = str(r.get("密碼", "")).strip()
-                                if stored_p in (p, in_hash):
-                                    matched.append(r)
-                    except Exception as e:
-                        sheet_err = str(e)
-
-                    if sheet_err:
-                        st.error(f"讀取『{ACCOUNT_SHEET_NAME}』失敗：{sheet_err}")
-                    elif matched:
-                        st.session_state.auth_user = u
-                        acc_name = str(matched[0].get("姓名", "")).strip()
-                        if not acc_name and "教師代碼" in df_total.columns:
-                            t_sub = df_total[df_total["教師代碼"].str.strip().str.lower() == u.lower()]
-                            if len(t_sub) > 0:
-                                acc_name = str(t_sub.iloc[0]["教師姓名"]).strip()
-                        st.session_state.auth_name = acc_name
-                        st.session_state.auth_role = str(
-                            matched[0].get("角色", "人事")
-                        ).strip() or "人事"
-                        if acc_name:
-                            st.session_state["swap_dept_a"] = "全部科別"
-                            st.session_state["swap_teacher_a"] = acc_name
-                            st.session_state["q_dept"] = "全部科別"
-                            st.session_state["q_teacher"] = acc_name
-                        st.rerun()
-                    elif user_exists_in_sheet:
-                        st.error(f"找到帳號「{u}」，但密碼不符，請確認密碼。")
-                    elif "教師代碼" in df_total.columns:
-                        t_match = df_total[df_total["教師代碼"].str.strip().str.lower() == u.lower()]
-                        if len(t_match) > 0 and p == u:
-                            t_name = str(t_match.iloc[0]["教師姓名"]).strip()
-                            st.session_state.auth_user = u
-                            st.session_state.auth_name = t_name
-                            st.session_state.auth_role = "教師"
-                            st.session_state["swap_dept_a"] = "全部科別"
-                            st.session_state["swap_teacher_a"] = t_name
-                            st.session_state["q_dept"] = "全部科別"
-                            st.session_state["q_teacher"] = t_name
-                            st.rerun()
-                        elif len(t_match) > 0:
-                            st.error("教師密碼錯誤（預設密碼與職編相同）。")
-                        else:
-                            st.error(f"查無帳號「{u}」（在『{ACCOUNT_SHEET_NAME}』與主課表『教師代碼』皆無此帳號）。")
+                    rem_sec = get_login_lock_remaining(u)
+                    if rem_sec > 0:
+                        rem_m, rem_s = divmod(rem_sec, 60)
+                        st.error(f"🔒 此帳號目前鎖定中，請等待 **{rem_m} 分 {rem_s} 秒** 後再試。")
                     else:
-                        st.error("帳號或密碼錯誤")
+                        admin_u = st.secrets.get("ADMIN_USERNAME", "t1112")
+                        admin_p = st.secrets.get("ADMIN_PASSWORD", "841020")
+
+                        if u == admin_u and p == admin_p:
+                            clear_login_failure(u)
+                            st.session_state.auth_user = u
+                            st.session_state.auth_name = "最高管理員"
+                            st.session_state.auth_role = "最高管理員"
+                            st.rerun()
+                        else:
+                            matched = []
+                            user_exists_in_sheet = False
+                            sheet_err = None
+                            try:
+                                accs = load_hr_accounts()
+                                in_hash = hash_password(p)
+                                for r in accs:
+                                    if str(r.get("帳號", "")).strip().lower() == u.lower():
+                                        user_exists_in_sheet = True
+                                        stored_p = str(r.get("密碼", "")).strip()
+                                        if stored_p in (p, in_hash):
+                                            matched.append(r)
+                            except Exception as e:
+                                sheet_err = str(e)
+
+                            if sheet_err:
+                                st.error(f"讀取『{ACCOUNT_SHEET_NAME}』失敗：{sheet_err}")
+                            elif matched:
+                                clear_login_failure(u)
+                                st.session_state.auth_user = u
+                                acc_name = str(matched[0].get("姓名", "")).strip()
+                                if not acc_name and "教師代碼" in df_total.columns:
+                                    t_sub = df_total[df_total["教師代碼"].str.strip().str.lower() == u.lower()]
+                                    if len(t_sub) > 0:
+                                        acc_name = str(t_sub.iloc[0]["教師姓名"]).strip()
+                                st.session_state.auth_name = acc_name
+                                st.session_state.auth_role = str(
+                                    matched[0].get("角色", "人事")
+                                ).strip() or "人事"
+                                if acc_name:
+                                    st.session_state["swap_dept_a"] = "全部科別"
+                                    st.session_state["swap_teacher_a"] = acc_name
+                                    st.session_state["q_dept"] = "全部科別"
+                                    st.session_state["q_teacher"] = acc_name
+                                st.rerun()
+                            elif user_exists_in_sheet:
+                                hint = record_login_failure(u)
+                                st.error(f"找到帳號「{u}」，但密碼不符。{hint}")
+                            elif "教師代碼" in df_total.columns:
+                                t_match = df_total[df_total["教師代碼"].str.strip().str.lower() == u.lower()]
+                                if len(t_match) > 0 and p == u:
+                                    clear_login_failure(u)
+                                    t_name = str(t_match.iloc[0]["教師姓名"]).strip()
+                                    st.session_state.auth_user = u
+                                    st.session_state.auth_name = t_name
+                                    st.session_state.auth_role = "教師"
+                                    st.session_state["swap_dept_a"] = "全部科別"
+                                    st.session_state["swap_teacher_a"] = t_name
+                                    st.session_state["q_dept"] = "全部科別"
+                                    st.session_state["q_teacher"] = t_name
+                                    st.rerun()
+                                elif len(t_match) > 0:
+                                    hint = record_login_failure(u)
+                                    st.error(f"教師密碼錯誤（預設密碼與職編相同）。{hint}")
+                                else:
+                                    hint = record_login_failure(u)
+                                    st.error(f"查無帳號「{u}」。{hint}")
+                            else:
+                                hint = record_login_failure(u)
+                                st.error(f"帳號或密碼錯誤。{hint}")
 
             with st.popover("❓ 忘記密碼"):
                 st.caption("請輸入您的「職編」與「姓名」驗證，驗證成功將重設密碼為預設值（與職編相同）。")
@@ -766,6 +820,7 @@ with st.sidebar:
                         if len(check) > 0:
                             try:
                                 upsert_user_password(c_val, c_val, n_val, "教師")
+                                clear_login_failure(c_val)
                                 st.success("✅ 已將密碼重設為您的職編！請重新登入。")
                             except Exception as e:
                                 st.error(f"重設失敗：{e}")
@@ -826,13 +881,17 @@ with st.sidebar:
                         for r in reversed(my_logs_sb[-5:]):
                             st.markdown(
                                 f"- **{r.get('時間', '')[:10]}**｜{r.get('假別', '')} {r.get('節數', '')} 節  \n"
-                                f"  <span style='font-size:0.85em;color:#57606a;'>{html.escape(r.get('調代課明細', '')[:36])}...</span>",
+                                f"  <span style='font-size:0.85em;opacity:0.75;'>{html.escape(r.get('調代課明細', '')[:36])}...</span>",
                                 unsafe_allow_html=True,
                             )
                 except Exception:
                     st.caption("暫時無法讀取紀錄。")
 
             if st.button("登出", use_container_width=True):
+                st.session_state.swap_cart = []
+                st.session_state.selected_orig_lbl = "請選擇"
+                st.session_state.last_teacher_a = "請選擇"
+                st.session_state.swap_alert = None
                 for k in ("auth_user", "auth_name", "auth_role", "swap_teacher_a", "q_teacher"):
                     st.session_state.pop(k, None)
                 st.rerun()
@@ -844,9 +903,49 @@ FONT_CSS_MAP = {
     "新細明體": '"PMingLiU", "新細明體", serif',
 }
 
+# ---------- 動態主題配色 ----------
+if is_dark:
+    bg_app = "#0f172a"
+    bg_sidebar = "#1e293b"
+    bg_surface = "#1e293b"
+    bg_surface_alt = "#0f172a"
+    text_main = "#f1f5f9"
+    text_muted = "#94a3b8"
+    border_col = "#334155"
+    tab_bg = "#1e293b"
+    tab_text = "#e2e8f0"
+    info_bg = "#1e293b"
+    info_border = "#38bdf8"
+    cart_bg = "#2b2416"
+    cart_text = "#fef3c7"
+    kpi_bg = "linear-gradient(135deg, #1e293b 0%, #0f172a 100%)"
+else:
+    bg_app = "#f8fafc"
+    bg_sidebar = "#f1f5f9"
+    bg_surface = "#ffffff"
+    bg_surface_alt = "#fafbfc"
+    text_main = "#1f2328"
+    text_muted = "#57606a"
+    border_col = "#d0d7de"
+    tab_bg = "#f0f4f8"
+    tab_text = "#24292f"
+    info_bg = "#f0f7ff"
+    info_border = "#0969da"
+    cart_bg = "#fff8e1"
+    cart_text = "#1f2328"
+    kpi_bg = "linear-gradient(135deg, #ffffff 0%, #f0f7ff 100%)"
+
 st.markdown(
     f"""
     <style>
+    .stApp {{
+        background-color: {bg_app} !important;
+        color: {text_main} !important;
+    }}
+    section[data-testid="stSidebar"] {{
+        background-color: {bg_sidebar} !important;
+        color: {text_main} !important;
+    }}
     html, body, [class*="css"] {{
         font-family: {FONT_CSS_MAP[font_choice]} !important;
         font-size: {font_size}px !important;
@@ -866,25 +965,48 @@ st.markdown(
         padding: 18px 24px;
         border-radius: 12px;
         margin-bottom: 14px;
-        box-shadow: 0 4px 12px rgba(9, 105, 218, 0.18);
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        flex-wrap: wrap;
-        gap: 10px;
+        box-shadow: 0 4px 12px rgba(9, 105, 218, 0.22);
     }}
     .hero-title {{
-        font-size: 1.75em;
-        font-weight: 800;
-        letter-spacing: 1px;
-        margin: 0;
-        line-height: 1.3;
+        font-size: 1.75em; font-weight: 800; letter-spacing: 1px; margin: 0; line-height: 1.3;
     }}
-    .hero-sub {{
-        font-size: 0.92em;
-        opacity: 0.9;
-        margin-top: 4px;
+    .hero-sub {{ font-size: 0.92em; opacity: 0.9; margin-top: 4px; }}
+
+    .login-gate-card {{
+        background: {bg_surface};
+        border: 1.5px solid {border_col};
+        border-top: 5px solid #0969da;
+        border-radius: 14px;
+        padding: 40px 28px;
+        margin: 26px auto;
+        max-width: 680px;
+        text-align: center;
+        box-shadow: 0 8px 24px rgba(0,0,0,0.08);
     }}
+    .login-gate-card h2 {{ color: {text_main} !important; margin-bottom: 10px; }}
+    .login-gate-card p {{ color: {text_muted} !important; font-size: 1.05em; line-height: 1.7; }}
+
+    .adm-header-box {{
+        background: linear-gradient(135deg, #1e3a8a 0%, #2563eb 100%);
+        color: #ffffff;
+        padding: 16px 22px;
+        border-radius: 12px;
+        margin-bottom: 14px;
+        box-shadow: 0 4px 14px rgba(37, 99, 235, 0.25);
+    }}
+    .adm-header-title {{ font-size: 1.45em; font-weight: 800; letter-spacing: 0.5px; }}
+    .adm-header-sub {{ font-size: 0.92em; opacity: 0.92; margin-top: 4px; }}
+    .kpi-card {{
+        background: {kpi_bg};
+        border: 1.5px solid {border_col};
+        border-radius: 12px;
+        padding: 16px 18px;
+        margin-bottom: 14px;
+        box-shadow: 0 2px 8px rgba(0,0,0,0.05);
+    }}
+    .kpi-label {{ color: {text_muted}; font-size: 0.9em; font-weight: 700; margin-bottom: 6px; }}
+    .kpi-val {{ color: #2563eb; font-size: 1.9em; font-weight: 800; line-height: 1.1; }}
+
     div[data-baseweb="tab-list"] {{
         gap: 14px !important;
         overflow-x: auto !important;
@@ -893,27 +1015,22 @@ st.markdown(
         -webkit-overflow-scrolling: touch;
     }}
     button[data-baseweb="tab"] {{
-        min-height: 62px !important;
-        padding: 14px 30px !important;
+        min-height: 60px !important;
+        padding: 12px 26px !important;
         border-radius: 12px !important;
-        background-color: #f0f4f8 !important;
-        border: 2px solid #d0d7de !important;
-        color: #24292f !important;
+        background-color: {tab_bg} !important;
+        border: 2px solid {border_col} !important;
+        color: {tab_text} !important;
         white-space: nowrap !important;
         transition: all 0.2s ease;
     }}
     button[data-baseweb="tab"] p,
     button[data-baseweb="tab"] div,
     button[data-baseweb="tab"] span {{
-        font-size: 22px !important;
-        font-weight: 800 !important;
-        line-height: 1.3 !important;
-        margin: 0 !important;
+        font-size: 20px !important; font-weight: 800 !important; line-height: 1.3 !important; margin: 0 !important;
     }}
     button[data-baseweb="tab"]:hover {{
-        background-color: #ddf4ff !important;
         border-color: #0969da !important;
-        color: #0550ae !important;
     }}
     button[data-baseweb="tab"][aria-selected="true"] {{
         background-color: #0969da !important;
@@ -927,9 +1044,10 @@ st.markdown(
         color: #ffffff !important;
     }}
     div[data-baseweb="tab-highlight"] {{ display: none !important; }}
+
     .cart-card {{
-        background: #fff8e1;
-        color: #1f2328 !important;
+        background: {cart_bg};
+        color: {cart_text} !important;
         border: 1.5px solid #f59e0b;
         border-left: 6px solid #d97706;
         border-radius: 10px;
@@ -938,7 +1056,7 @@ st.markdown(
         line-height: 1.6;
         box-shadow: 0 2px 6px rgba(217, 119, 6, 0.12);
     }}
-    .cart-card b, .cart-card span {{ color: #1f2328 !important; }}
+    .cart-card b, .cart-card span {{ color: {cart_text} !important; }}
     .cart-tag-normal {{
         background: #0969da; color: #ffffff !important;
         padding: 2px 8px; border-radius: 6px; font-size: 0.85em; font-weight: 700; margin-right: 6px;
@@ -949,24 +1067,24 @@ st.markdown(
     }}
     .tt-table-wrap {{
         width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch;
-        border-radius: 10px; border: 1px solid #d0d7de; background: #ffffff;
+        border-radius: 10px; border: 1px solid {border_col}; background: {bg_surface};
         box-shadow: 0 1px 4px rgba(0, 0, 0, 0.04);
     }}
     table.tt-grid {{
         width: 100%; min-width: 720px; border-collapse: collapse; table-layout: fixed;
-        color: #1f2328 !important;
+        color: {text_main} !important;
     }}
     table.tt-grid th {{
-        background: #f0f4f8; color: #1f2328 !important; font-weight: 800;
-        text-align: center; padding: 12px 6px; border: 1px solid #d0d7de; font-size: 1.02em;
+        background: {tab_bg}; color: {text_main} !important; font-weight: 800;
+        text-align: center; padding: 12px 6px; border: 1px solid {border_col}; font-size: 1.02em;
     }}
     table.tt-grid th.period-col {{ width: 86px; }}
     table.tt-grid td {{
-        border: 1px solid #d0d7de; padding: 10px 6px; text-align: center;
-        vertical-align: middle; height: 92px; line-height: 1.4; color: #1f2328 !important;
+        border: 1px solid {border_col}; padding: 10px 6px; text-align: center;
+        vertical-align: middle; height: 92px; line-height: 1.4; color: {text_main} !important;
     }}
-    table.tt-grid td.period-cell {{ background: #fafbfc; font-weight: 700; color: #24292f !important; white-space: nowrap; }}
-    table.tt-grid td.empty-cell {{ background: #fafbfc; color: #8c959f !important; }}
+    table.tt-grid td.period-cell {{ background: {bg_surface_alt}; font-weight: 700; white-space: nowrap; }}
+    table.tt-grid td.empty-cell {{ background: {bg_surface_alt}; color: {text_muted} !important; }}
     table.tt-grid tr.noon-row td {{
         background: #1f2328; color: #ffffff !important; font-weight: 700;
         font-size: 0.9em; height: 28px; padding: 4px; letter-spacing: 3px;
@@ -975,14 +1093,14 @@ st.markdown(
         border-radius: 10px; padding: 12px 8px; margin-bottom: 6px; text-align: center;
         min-height: 98px; display: flex; flex-direction: column; justify-content: center; line-height: 1.4;
     }}
-    .tt-empty {{ border: 1px dashed #d0d7de; background-color: #fafbfc; color: #8c959f !important; }}
+    .tt-empty {{ border: 1px dashed {border_col}; background-color: {bg_surface_alt}; color: {text_muted} !important; }}
     .tt-green {{ border: 1.5px solid #2da44e; background-color: #dafbe1; color: #116329 !important; }}
     .tt-red {{ border: 1.5px solid #cf222e; background-color: #ffebe9; color: #82071e !important; }}
     .tt-blue {{ border: 2px solid #0969da; background-color: #ddf4ff; color: #0550ae !important; }}
     .tt-done {{ border: 1.5px solid #8250df; background-color: #fbefff; color: #512a97 !important; }}
     .tt-warn {{ border: 1.5px solid #bf8700; background-color: #fff8c5; color: #7d4e00 !important; }}
     .tt-banned {{ border: 1.5px solid #6e7781; background-color: #eaeef2; color: #424a53 !important; }}
-    .tt-normal {{ border: 1px solid #d0d7de; background-color: #ffffff; color: #24292f !important; }}
+    .tt-normal {{ border: 1px solid {border_col}; background-color: {bg_surface}; color: {text_main} !important; }}
     .tt-subj {{ font-weight: 700; font-size: 1.08em; }}
     .tt-meta {{ font-size: 0.95em; margin-top: 3px; }}
     .tt-badge {{ font-size: 0.86em; margin-top: 4px; font-weight: 600; }}
@@ -992,18 +1110,17 @@ st.markdown(
         padding: 2px 14px; border-radius: 12px; display: inline-block; margin-top: -12px;
     }}
     .teacher-info-box {{
-        background: #f0f7ff; color: #1f2328 !important; border: 1px solid #b6d4fe;
-        border-left: 5px solid #0969da; border-radius: 8px; padding: 10px 16px;
+        background: {info_bg}; color: {text_main} !important; border: 1px solid {border_col};
+        border-left: 5px solid {info_border}; border-radius: 8px; padding: 10px 16px;
         margin: 8px 0 14px 0; font-size: 0.98em; line-height: 1.6;
     }}
-    .teacher-info-box b, .teacher-info-box span {{ color: #0b3c5d !important; }}
     .footer-warning {{
         margin-top: 28px; padding: 14px 18px; background-color: #fff8c5;
         border: 1.5px solid #bf8700; border-radius: 8px; text-align: center;
         font-weight: 700; font-size: 1.05em; color: #7d4e00 !important; line-height: 1.7;
     }}
-    .footer-credit {{ margin-top: 10px; padding: 10px 14px; text-align: center; font-size: 0.95em; color: #57606a; }}
-    .footer-credit a {{ color: #0969da; text-decoration: none; font-weight: 600; }}
+    .footer-credit {{ margin-top: 10px; padding: 10px 14px; text-align: center; font-size: 0.95em; color: {text_muted}; }}
+    .footer-credit a {{ color: #38bdf8; text-decoration: none; font-weight: 600; }}
     .footer-credit a:hover {{ text-decoration: underline; }}
     @media (max-width: 768px) {{
         .block-container {{ padding-top: 0.8rem !important; padding-left: 0.6rem !important; padding-right: 0.6rem !important; max-width: 100% !important; }}
@@ -1142,15 +1259,9 @@ def set_cell_borders(cell, top=None, bottom=None, left=None, right=None):
 
 
 def set_cell_text(
-    cell,
-    text,
-    font_name="標楷體",
-    size_pt=11,
-    bold=False,
-    align=WD_ALIGN_PARAGRAPH.CENTER,
-    valign=WD_ALIGN_VERTICAL.CENTER,
-    color_rgb=None,
-    no_wrap=False,
+    cell, text, font_name="標楷體", size_pt=11, bold=False,
+    align=WD_ALIGN_PARAGRAPH.CENTER, valign=WD_ALIGN_VERTICAL.CENTER,
+    color_rgb=None, no_wrap=False,
 ):
     cell.text = ""
     cell.vertical_alignment = valign
@@ -1179,12 +1290,8 @@ def set_cell_width(cell, cm_val):
 
 
 def generate_swap_docx(
-    teacher_name: str,
-    leave_type: str,
-    start_date: date,
-    end_date: date,
-    items: list,
-    font_name: str = "標楷體",
+    teacher_name: str, leave_type: str, start_date: date, end_date: date,
+    items: list, font_name: str = "標楷體",
 ) -> BytesIO:
     sorted_items = sort_swap_items(items)
     generated_at = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M:%S")
@@ -1277,12 +1384,8 @@ def generate_swap_docx(
         for ci, h_text in enumerate(headers):
             is_sign_col = ci == 13
             set_cell_text(
-                table.cell(1, ci),
-                h_text,
-                font_name=font_name,
-                size_pt=10 if is_sign_col else 11,
-                bold=True,
-                no_wrap=is_sign_col,
+                table.cell(1, ci), h_text, font_name=font_name,
+                size_pt=10 if is_sign_col else 11, bold=True, no_wrap=is_sign_col,
             )
         table.rows[1].height_rule = WD_ROW_HEIGHT_RULE.EXACTLY
         table.rows[1].height = Cm(0.8)
@@ -1321,24 +1424,14 @@ def generate_swap_docx(
                 tgt_subj = it["tgt_subject"]
                 if "空堂強行調課" in tgt_subj:
                     set_cell_text(
-                        table.cell(row_idx, 12),
-                        "空堂強行調課",
-                        font_name=font_name,
-                        size_pt=7.5,
-                        align=WD_ALIGN_PARAGRAPH.RIGHT,
-                        valign=WD_ALIGN_VERTICAL.BOTTOM,
-                        no_wrap=True,
+                        table.cell(row_idx, 12), "空堂強行調課", font_name=font_name,
+                        size_pt=7.5, align=WD_ALIGN_PARAGRAPH.RIGHT,
+                        valign=WD_ALIGN_VERTICAL.BOTTOM, no_wrap=True,
                     )
                 elif it.get("force_swap", False):
-                    set_cell_text(
-                        table.cell(row_idx, 12),
-                        f"{tgt_subj}\n(強行)",
-                        font_name=font_name,
-                        size_pt=10,
-                    )
+                    set_cell_text(table.cell(row_idx, 12), f"{tgt_subj}\n(強行)", font_name=font_name, size_pt=10)
                 else:
                     set_cell_text(table.cell(row_idx, 12), tgt_subj, font_name=font_name, size_pt=11)
-
                 set_cell_text(table.cell(row_idx, 13), "", font_name=font_name, size_pt=11)
             else:
                 for ci in range(14):
@@ -1347,11 +1440,8 @@ def generate_swap_docx(
 
         c_foot = table.cell(7, 0).merge(table.cell(7, 13))
         set_cell_text(
-            c_foot,
-            " □ 無課務問題        教學組：",
-            font_name=font_name,
-            size_pt=12,
-            align=WD_ALIGN_PARAGRAPH.LEFT,
+            c_foot, " □ 無課務問題        教學組：",
+            font_name=font_name, size_pt=12, align=WD_ALIGN_PARAGRAPH.LEFT,
         )
         table.rows[7].height_rule = WD_ROW_HEIGHT_RULE.EXACTLY
         table.rows[7].height = Cm(1.0)
@@ -1398,12 +1488,8 @@ def generate_swap_docx(
 
 
 def build_printable_html(
-    teacher_name: str,
-    leave_type: str,
-    start_date: date,
-    end_date: date,
-    items: list,
-    font_name: str = "標楷體",
+    teacher_name: str, leave_type: str, start_date: date, end_date: date,
+    items: list, font_name: str = "標楷體",
 ) -> str:
     sorted_items = sort_swap_items(items)
     generated_at = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M:%S")
@@ -1559,7 +1645,7 @@ def build_printable_html(
     """
 
 
-# ---------- 置頂標題橫幅與電子鐘 ----------
+# ---------- 置頂標題橫幅與加寬版電子鐘 ----------
 now_tw = datetime.now(TW_TZ)
 st.markdown(
     """
@@ -1579,16 +1665,17 @@ components.html(
         @import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@600;800&display=swap');
         body { margin: 0; padding: 2px 0; background: transparent; }
         .clock-wrap {
-            display: inline-flex; align-items: center; gap: 14px;
+            display: flex; align-items: center; justify-content: space-between;
+            width: 100%; box-sizing: border-box;
             background: linear-gradient(135deg, #0b132b 0%, #1c2541 55%, #0f3460 100%);
             border: 1.5px solid rgba(56, 189, 248, 0.55);
-            box-shadow: 0 0 16px rgba(56, 189, 248, 0.28), inset 0 0 10px rgba(14, 165, 233, 0.15);
-            border-radius: 12px; padding: 10px 18px;
+            box-shadow: 0 0 18px rgba(56, 189, 248, 0.28), inset 0 0 12px rgba(14, 165, 233, 0.15);
+            border-radius: 12px; padding: 12px 26px;
             font-family: 'Microsoft JhengHei', sans-serif;
-            max-width: 100%; box-sizing: border-box;
         }
+        .left-grp { display: flex; align-items: center; gap: 16px; }
         .pulse-dot {
-            width: 10px; height: 10px; border-radius: 50%;
+            width: 12px; height: 12px; border-radius: 50%;
             background: #22d3ee; box-shadow: 0 0 10px #22d3ee, 0 0 20px #06b6d4;
             animation: pulse 1.2s infinite ease-in-out; flex-shrink: 0;
         }
@@ -1597,28 +1684,29 @@ components.html(
             50% { transform: scale(1.35); opacity: 0.45; }
         }
         .date-box {
-            color: #cbd5e1; font-size: 13.5px; font-weight: 700;
-            letter-spacing: 0.8px; border-right: 1px solid rgba(148, 163, 184, 0.35);
-            padding-right: 14px; line-height: 1.3;
+            color: #e2e8f0; font-size: 16px; font-weight: 700;
+            letter-spacing: 1px; line-height: 1.3;
         }
-        .date-tag { color: #38bdf8; font-size: 11px; letter-spacing: 1.5px; font-weight: 800; }
+        .date-tag { color: #38bdf8; font-size: 11px; letter-spacing: 2px; font-weight: 800; }
         .time-box {
-            display: flex; align-items: baseline; gap: 4px;
+            display: flex; align-items: baseline; gap: 6px;
             font-family: 'Orbitron', 'Courier New', monospace;
-            color: #e0f2fe; text-shadow: 0 0 8px rgba(56, 189, 248, 0.85), 0 0 18px rgba(14, 165, 233, 0.55);
+            color: #e0f2fe; text-shadow: 0 0 10px rgba(56, 189, 248, 0.85), 0 0 20px rgba(14, 165, 233, 0.55);
         }
-        .hm { font-size: 24px; font-weight: 800; letter-spacing: 2px; }
+        .hm { font-size: 30px; font-weight: 800; letter-spacing: 3px; }
         .sec {
-            font-size: 14px; font-weight: 600; color: #38bdf8;
+            font-size: 16px; font-weight: 700; color: #38bdf8;
             background: rgba(56, 189, 248, 0.14); border: 1px solid rgba(56, 189, 248, 0.4);
-            border-radius: 5px; padding: 1px 6px; margin-left: 2px;
+            border-radius: 6px; padding: 2px 8px;
         }
     </style>
     <div class="clock-wrap">
-        <div class="pulse-dot"></div>
-        <div class="date-box">
-            <div class="date-tag">LIVE · TAIPEI</div>
-            <div id="c-date">----/--/--</div>
+        <div class="left-grp">
+            <div class="pulse-dot"></div>
+            <div class="date-box">
+                <div class="date-tag">LIVE · TAIPEI TIME</div>
+                <div id="c-date">----/--/--</div>
+            </div>
         </div>
         <div class="time-box">
             <span class="hm" id="c-hm">--:--</span>
@@ -1645,9 +1733,41 @@ components.html(
     setInterval(updateClock, 1000);
     </script>
     """,
-    height=68,
+    height=78,
 )
 
+# ==================== 未登入阻擋：需要先登入才看得到系統資訊 ====================
+if not st.session_state.get("auth_user"):
+    st.markdown(
+        """
+        <div class="login-gate-card">
+            <h2>🔒 請先登入系統</h2>
+            <p>
+                為了保護全校師生課表與調代課資料安全，<br>
+                請先從<b>左側欄位「🔐 登入（老師職編／管理後台）」</b>輸入帳號密碼登入後，<br>
+                即可使用「調代課查詢及出單」、「各科教師課表查詢」與「各班級課表查詢」等功能。
+            </p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        """
+        <div class='footer-warning'>
+            ⚠️ 調代課僅供參考，正式課務與規定仍依教學組為準。<br>
+            <span style='font-size:0.92em;font-weight:500;'>
+                💡 本系統由衛生組基於資訊興趣開發，方便同仁輔助使用，非教學組官方系統。
+            </span>
+        </div>
+        <div class='footer-credit'>
+            創作者：<strong>余鼎元</strong> ｜ 有問題可以跟我聯絡：<a href='mailto:t1112@djsh.tc.edu.tw'>t1112@djsh.tc.edu.tw</a>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    st.stop()
+
+# ==================== 已登入：載入主系統 ====================
 has_dept = "科別" in df_total.columns
 if has_dept:
     valid_depts = [
@@ -1790,7 +1910,7 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
     for di, d in enumerate(DAYS):
         d_date = calc_date_in_week(dlg_tgt_week, d)
         hdr_cols[di + 1].markdown(
-            f"<div style='text-align:center;font-weight:700;'>星期{d}<br><span style='font-weight:400;color:#57606a;'>({d_date.month}/{d_date.day})</span></div>",
+            f"<div style='text-align:center;font-weight:700;'>星期{d}<br><span style='font-weight:400;opacity:0.75;'>({d_date.month}/{d_date.day})</span></div>",
             unsafe_allow_html=True,
         )
 
@@ -1927,13 +2047,8 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
 
 @st.dialog("📩 是否通知被調課老師？")
 def show_download_confirm_dialog(
-    docx_bytes: bytes,
-    docx_filename: str,
-    form_teacher: str,
-    leave_type: str,
-    leave_start: date,
-    leave_end: date,
-    items: list,
+    docx_bytes: bytes, docx_filename: str, form_teacher: str,
+    leave_type: str, leave_start: date, leave_end: date, items: list,
 ):
     st.markdown("下載 Word 調代課單時，**是否要同時傳送通知給被調課老師與課務編輯？**")
     c1, c2 = st.columns(2)
@@ -2094,7 +2209,7 @@ with tab_swap:
                     for di, d in enumerate(DAYS):
                         d_date = calc_date_in_week(orig_date, d)
                         hdr_orig[di + 1].markdown(
-                            f"<div style='text-align:center;font-weight:700;'>星期{d}<br><span style='font-weight:400;color:#57606a;'>({d_date.month}/{d_date.day})</span></div>",
+                            f"<div style='text-align:center;font-weight:700;'>星期{d}<br><span style='font-weight:400;opacity:0.75;'>({d_date.month}/{d_date.day})</span></div>",
                             unsafe_allow_html=True,
                         )
 
@@ -2144,7 +2259,7 @@ with tab_swap:
                                         if st.button("選這節請假", key=f"pick_orig_{teacher_a}_{d}_{p}_{rw['班級名稱']}", use_container_width=True):
                                             show_swap_dialog(df_total, teacher_a, rw, orig_date, tgt_week_date)
 
-        # ---------- 待印清單：請假日期自動對應調課清單 ----------
+        # ---------- 待印清單 ----------
         st.divider()
         st.subheader(f"📋 調代課單待印清單（目前共 {len(st.session_state.swap_cart)} 筆）")
         st.caption("📌 系統會自動依「原課程日期與節次」由小到大排序。")
@@ -2167,13 +2282,9 @@ with tab_swap:
         with fc4:
             leave_end = st.date_input("請假迄日（已自動對應）", value=auto_end)
 
-        # 登入者若與「請假教師姓名」不同，跳出警語並要求勾選確認
         auth_n_now = st.session_state.get("auth_name", "").strip()
         is_for_other = bool(
-            st.session_state.get("auth_user")
-            and auth_n_now
-            and form_teacher.strip()
-            and form_teacher.strip() != auth_n_now
+            auth_n_now and form_teacher.strip() and form_teacher.strip() != auth_n_now
         )
         allow_output = True
         if is_for_other:
@@ -2216,12 +2327,8 @@ with tab_swap:
                 st.info("👆 請先勾選上方確認方塊，再進行列印、下載或儲存。")
             else:
                 docx_buf = generate_swap_docx(
-                    form_teacher or "請假教師",
-                    leave_type,
-                    leave_start,
-                    leave_end,
-                    st.session_state.swap_cart,
-                    font_name=docx_font_choice,
+                    form_teacher or "請假教師", leave_type, leave_start, leave_end,
+                    st.session_state.swap_cart, font_name=docx_font_choice,
                 )
                 docx_bytes = docx_buf.getvalue()
                 docx_filename = f"{form_teacher or '教師'}_教師調代課單_{now_tw.strftime('%Y%m%d')}.docx"
@@ -2229,47 +2336,31 @@ with tab_swap:
                 bc1, bc2, bc3, bc4 = st.columns([2, 2, 1.5, 0.8])
                 with bc1:
                     print_html = build_printable_html(
-                        form_teacher or "請假教師",
-                        leave_type,
-                        leave_start,
-                        leave_end,
-                        st.session_state.swap_cart,
-                        font_name=docx_font_choice,
+                        form_teacher or "請假教師", leave_type, leave_start, leave_end,
+                        st.session_state.swap_cart, font_name=docx_font_choice,
                     )
                     components.html(print_html, height=56)
                 with bc2:
                     if st.button(
                         f"📄 下載 Word 單（{len(st.session_state.swap_cart)} 節）",
-                        type="primary",
-                        use_container_width=True,
+                        type="primary", use_container_width=True,
                     ):
                         show_download_confirm_dialog(
-                            docx_bytes,
-                            docx_filename,
-                            form_teacher or "請假教師",
-                            leave_type,
-                            leave_start,
-                            leave_end,
-                            st.session_state.swap_cart,
+                            docx_bytes, docx_filename, form_teacher or "請假教師",
+                            leave_type, leave_start, leave_end, st.session_state.swap_cart,
                         )
                 with bc3:
-                    if st.session_state.get("auth_user"):
-                        if st.button("💾 儲存並通知對方", use_container_width=True):
-                            try:
-                                save_teacher_swap_record(
-                                    st.session_state.auth_user,
-                                    form_teacher or st.session_state.get("auth_name", ""),
-                                    leave_type,
-                                    leave_start,
-                                    leave_end,
-                                    st.session_state.swap_cart,
-                                    df_total,
-                                )
-                                st.success("✅ 已儲存並通知被調課老師與課務編輯！")
-                            except Exception as e:
-                                st.error(f"儲存失敗：{e}")
-                    else:
-                        st.caption("登入後可儲存並通知")
+                    if st.button("💾 儲存並通知對方", use_container_width=True):
+                        try:
+                            save_teacher_swap_record(
+                                st.session_state.auth_user,
+                                form_teacher or st.session_state.get("auth_name", ""),
+                                leave_type, leave_start, leave_end,
+                                st.session_state.swap_cart, df_total,
+                            )
+                            st.success("✅ 已儲存並通知被調課老師與課務編輯！")
+                        except Exception as e:
+                            st.error(f"儲存失敗：{e}")
                 with bc4:
                     if st.button("🧹 清空", use_container_width=True):
                         st.session_state.swap_cart = []
@@ -2279,9 +2370,7 @@ with tab_swap:
 
 # ==================== 分頁 2：各科教師課表查詢 ====================
 with tab_teacher:
-    if not st.session_state.get("auth_user"):
-        st.info("🔒 請先從左側「登入（老師職編／管理後台）」登入後，方可檢視教師課表。")
-    elif not sys_flags["enable_teacher_query"]:
+    if not sys_flags["enable_teacher_query"]:
         st.warning("🚧 「各科教師課表查詢」功能目前由最高管理員暫時關閉中。")
     else:
         st.subheader("👨‍🏫 各科教師課表查詢")
@@ -2299,7 +2388,6 @@ with tab_teacher:
         else:
             render_teacher_summary(df_total, q_teacher)
 
-            # 顯示該教師「已確認」的調課異動提醒（不更動原本每週固定課表）
             try:
                 confirmed_n = [
                     n for n in load_swap_notifications()
@@ -2327,9 +2415,7 @@ with tab_teacher:
 
 # ==================== 分頁 3：各班級課表查詢 ====================
 with tab_class:
-    if not st.session_state.get("auth_user"):
-        st.info("🔒 請先從左側「登入（老師職編／管理後台）」登入後，方可檢視班級課表與授課老師姓名。")
-    elif not sys_flags["enable_class_query"]:
+    if not sys_flags["enable_class_query"]:
         st.warning("🚧 「各班級課表查詢」功能目前由最高管理員暫時關閉中。")
     else:
         st.subheader("🏫 各班級課表查詢")
@@ -2343,86 +2429,111 @@ with tab_class:
         )
 
 # ==================== 個人調代課紀錄與通知 ====================
-if st.session_state.get("auth_user"):
-    st.divider()
-    me_code = st.session_state.get("auth_user", "").strip()
-    me_name = st.session_state.get("auth_name", "").strip() or me_code
-    with st.expander(f"🗂️ 我的調代課紀錄與通知（{me_name}｜{me_code}）", expanded=True):
-        tab_my_rec, tab_my_notify = st.tabs(["📋 我申請的調代課紀錄", "📩 收到其他老師的調課通知"])
-        with tab_my_rec:
-            try:
-                my_logs = load_teacher_swap_logs()
-                if not my_logs:
-                    st.info("目前尚無任何個人調代課紀錄。")
+st.divider()
+me_code = st.session_state.get("auth_user", "").strip()
+me_name = st.session_state.get("auth_name", "").strip() or me_code
+with st.expander(f"🗂️ 我的調代課紀錄與通知（{me_name}｜{me_code}）", expanded=True):
+    tab_my_rec, tab_my_notify = st.tabs(["📋 我申請的調代課紀錄", "📩 收到其他老師的調課通知"])
+    with tab_my_rec:
+        try:
+            my_logs = load_teacher_swap_logs()
+            if not my_logs:
+                st.info("目前尚無任何個人調代課紀錄。")
+            else:
+                df_my = pd.DataFrame(my_logs)
+                if "職編" in df_my.columns:
+                    df_my = df_my[df_my["職編"].astype(str).str.strip().str.lower() == me_code.lower()]
+                if len(df_my) == 0:
+                    st.info("目前尚無您的調代課紀錄。")
                 else:
-                    df_my = pd.DataFrame(my_logs)
-                    if "職編" in df_my.columns:
-                        df_my = df_my[df_my["職編"].astype(str).str.strip().str.lower() == me_code.lower()]
-                    if len(df_my) == 0:
-                        st.info("目前尚無您的調代課紀錄。")
-                    else:
-                        st.dataframe(df_my.iloc[::-1].reset_index(drop=True), use_container_width=True)
-            except Exception as e:
-                st.warning(f"讀取『{TEACHER_SWAP_LOG_SHEET}』失敗：{e}")
+                    st.dataframe(df_my.iloc[::-1].reset_index(drop=True), use_container_width=True)
+        except Exception as e:
+            st.warning(f"讀取『{TEACHER_SWAP_LOG_SHEET}』失敗：{e}")
 
-        with tab_my_notify:
-            try:
-                all_notifs = load_swap_notifications()
-                if not all_notifs:
-                    st.info("目前尚未收到任何調課通知。")
+    with tab_my_notify:
+        try:
+            all_notifs = load_swap_notifications()
+            if not all_notifs:
+                st.info("目前尚未收到任何調課通知。")
+            else:
+                my_notifs = [
+                    n for n in all_notifs
+                    if n.get("被通知教師職編", "").lower() == me_code.lower()
+                    or n.get("被通知教師姓名", "") == me_name
+                ]
+                if not my_notifs:
+                    st.info("目前尚未收到其他老師的調課通知。")
                 else:
-                    my_notifs = [
-                        n for n in all_notifs
-                        if n.get("被通知教師職編", "").lower() == me_code.lower()
-                        or n.get("被通知教師姓名", "") == me_name
-                    ]
-                    if not my_notifs:
-                        st.info("目前尚未收到其他老師的調課通知。")
-                    else:
-                        for idx, n in enumerate(reversed(my_notifs)):
-                            n_time = n.get("通知時間", "")
-                            n_code = n.get("被通知教師職編", "")
-                            n_app = n.get("申請教師", "")
-                            n_orig = n.get("原課程", "")
-                            n_tgt = n.get("調入/對調課程", "")
-                            n_kind = n.get("類型", "")
-                            n_status = n.get("狀態", "已通知")
+                    for idx, n in enumerate(reversed(my_notifs)):
+                        n_time = n.get("通知時間", "")
+                        n_code = n.get("被通知教師職編", "")
+                        n_app = n.get("申請教師", "")
+                        n_orig = n.get("原課程", "")
+                        n_tgt = n.get("調入/對調課程", "")
+                        n_kind = n.get("類型", "")
+                        n_status = n.get("狀態", "已通知")
 
-                            c_info, c_ok, c_del = st.columns([4.4, 1.1, 0.9])
-                            with c_info:
-                                badge_color = "#1a7f37" if n_status == "已確認" else "#0969da"
-                                st.markdown(
-                                    f"<div class='cart-card'>"
-                                    f"<span style='background:{badge_color};color:#fff;padding:2px 8px;border-radius:6px;font-size:0.85em;font-weight:700;margin-right:6px;'>{html.escape(n_status)}</span>"
-                                    f"<b>申請人：</b>{html.escape(n_app)}（{html.escape(n_kind)}）｜"
-                                    f"<span style='font-size:0.88em;color:#57606a;'>{html.escape(n_time)}</span><br>"
-                                    f"<b>原課程：</b>{html.escape(n_orig)} <b>➔ 調入/對調：</b>{html.escape(n_tgt)}"
-                                    f"</div>",
-                                    unsafe_allow_html=True,
-                                )
-                            with c_ok:
-                                if n_status != "已確認":
-                                    if st.button("✅ 確認調課", key=f"ok_notif_{idx}_{n_time}", use_container_width=True):
-                                        update_notification_status(n_time, n_code, n_orig, "已確認")
-                                        st.success("已確認！調課資訊已同步至您的課表提醒。")
-                                        st.rerun()
-                                else:
-                                    st.caption("✔ 已同步")
-                            with c_del:
-                                if st.button("🗑️ 刪除", key=f"del_notif_{idx}_{n_time}", use_container_width=True):
-                                    delete_swap_notification(n_time, n_code, n_orig)
+                        c_info, c_ok, c_del = st.columns([4.4, 1.1, 0.9])
+                        with c_info:
+                            badge_color = "#1a7f37" if n_status == "已確認" else "#0969da"
+                            st.markdown(
+                                f"<div class='cart-card'>"
+                                f"<span style='background:{badge_color};color:#fff;padding:2px 8px;border-radius:6px;font-size:0.85em;font-weight:700;margin-right:6px;'>{html.escape(n_status)}</span>"
+                                f"<b>申請人：</b>{html.escape(n_app)}（{html.escape(n_kind)}）｜"
+                                f"<span style='font-size:0.88em;opacity:0.8;'>{html.escape(n_time)}</span><br>"
+                                f"<b>原課程：</b>{html.escape(n_orig)} <b>➔ 調入/對調：</b>{html.escape(n_tgt)}"
+                                f"</div>",
+                                unsafe_allow_html=True,
+                            )
+                        with c_ok:
+                            if n_status != "已確認":
+                                if st.button("✅ 確認調課", key=f"ok_notif_{idx}_{n_time}", use_container_width=True):
+                                    update_notification_status(n_time, n_code, n_orig, "已確認")
+                                    st.success("已確認！調課資訊已同步至您的課表提醒。")
                                     st.rerun()
-            except Exception as e:
-                st.warning(f"讀取『{NOTIFY_SHEET_NAME}』失敗：{e}")
+                            else:
+                                st.caption("✔ 已同步")
+                        with c_del:
+                            if st.button("🗑️ 刪除", key=f"del_notif_{idx}_{n_time}", use_container_width=True):
+                                delete_swap_notification(n_time, n_code, n_orig)
+                                st.rerun()
+        except Exception as e:
+            st.warning(f"讀取『{NOTIFY_SHEET_NAME}』失敗：{e}")
 
-# ==================== 管理後台區塊（依角色分流；課務編輯與人事無帳號管理） ====================
-if st.session_state.get("auth_user") and st.session_state.get("auth_role") != "教師":
+# ==================== 管理後台區塊（美化版；課務編輯與人事無帳號管理） ====================
+if st.session_state.get("auth_role") != "教師":
     st.divider()
     role = st.session_state.get("auth_role", "人事")
     user_now = st.session_state.get("auth_user", "")
-    st.markdown(f"### 🛠️ 管理後台（目前登入：{user_now}｜{role}）")
+
+    st.markdown(
+        f"""
+        <div class='adm-header-box'>
+            <div class='adm-header-title'>🛠️ 管理後台控制中心</div>
+            <div class='adm-header-sub'>目前登入：{html.escape(user_now)} ｜ 權限角色：<b>{html.escape(role)}</b></div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
     if role == "最高管理員":
+        try:
+            _dl_cnt = len(load_download_logs())
+            _au_cnt = len(load_audit_logs())
+            _nt_cnt = len(load_swap_notifications())
+            _fb_cnt = len(load_feedbacks())
+        except Exception:
+            _dl_cnt = _au_cnt = _nt_cnt = _fb_cnt = 0
+        kc1, kc2, kc3, kc4 = st.columns(4)
+        with kc1:
+            st.markdown(f"<div class='kpi-card'><div class='kpi-label'>📥 累計下載／出單</div><div class='kpi-val'>{_dl_cnt}</div></div>", unsafe_allow_html=True)
+        with kc2:
+            st.markdown(f"<div class='kpi-card'><div class='kpi-label'>📝 課表異動筆數</div><div class='kpi-val'>{_au_cnt}</div></div>", unsafe_allow_html=True)
+        with kc3:
+            st.markdown(f"<div class='kpi-card'><div class='kpi-label'>📩 調課通知總數</div><div class='kpi-val'>{_nt_cnt}</div></div>", unsafe_allow_html=True)
+        with kc4:
+            st.markdown(f"<div class='kpi-card'><div class='kpi-label'>💬 意見回饋數</div><div class='kpi-val'>{_fb_cnt}</div></div>", unsafe_allow_html=True)
+
         tab_names = [
             "📥 下載紀錄查詢",
             "✏️ 變更課程／授課老師",
@@ -2521,8 +2632,7 @@ if st.session_state.get("auth_user") and st.session_state.get("auth_role") != "�
                         with st.spinner("正在寫入主課表並記錄異動..."):
                             update_timetable_cell(
                                 ed_class, ed_day, ed_period,
-                                new_subj, new_t, new_room,
-                                user_now,
+                                new_subj, new_t, new_room, user_now,
                             )
                         st.success(f"✅ 已更新 {ed_class} 星期{ed_day} {ed_period}：{new_subj}（{new_t}）！")
                         st.rerun()
@@ -2665,11 +2775,9 @@ if st.session_state.get("auth_user") and st.session_state.get("auth_role") != "�
 # ---------- 意見回饋／問題回報區 ----------
 st.divider()
 with st.expander("💬 意見回饋／使用遇到問題？點此留言給我"):
-    default_fb_name = ""
-    if st.session_state.get("auth_user"):
-        _n = st.session_state.get("auth_name", "").strip()
-        _u = st.session_state.get("auth_user", "").strip()
-        default_fb_name = f"{_n} ({_u})" if _n else _u
+    _n = st.session_state.get("auth_name", "").strip()
+    _u = st.session_state.get("auth_user", "").strip()
+    default_fb_name = f"{_n} ({_u})" if _n else _u
 
     with st.form("feedback_form", clear_on_submit=True):
         fc1, fc2 = st.columns([1.2, 1.2])
