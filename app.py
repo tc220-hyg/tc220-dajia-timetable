@@ -167,14 +167,15 @@ def apply_dialog_theme_force():
             -webkit-text-fill-color: {dplaceholder} !important;
             opacity: 1 !important;
         }}
-        /* 提示框 (st.error / st.warning / st.success / st.info) 固定淺底深黑字 */
+        /* 提示框 (st.error / st.warning / st.success / st.info) 跟隨深/淺色 */
         div[role="dialog"] div[data-testid="stAlert"] {{
-            background-color: #ffffff !important;
+            background-color: {dsurf} !important;
+            border: 1.5px solid {dbdr} !important;
             border-radius: 8px !important;
         }}
         div[role="dialog"] div[data-testid="stAlert"] * {{
-            color: #111827 !important;
-            -webkit-text-fill-color: #111827 !important;
+            color: {dtxt} !important;
+            -webkit-text-fill-color: {dtxt} !important;
         }}
         /* 課表卡片：各狀態底色與高對比文字 */
         div[role="dialog"] .tt-card * {{ background-color: transparent !important; }}
@@ -1198,13 +1199,13 @@ if is_dark:
     footer_warn_text = "#fef3c7"
     color_scheme_css = "dark"
     alert_css = """
-    /* 深色模式：所有 st.alert（含側邊欄「已登入」與彈窗「衝堂警告」）統一為高對比淺底 + 純黑字，徹底杜絕白底白字 */
+    /* 深色模式：所有 st.alert 統一為深藍灰底 + 亮白字 */
     div[data-testid="stAlert"],
     div[data-testid="stNotification"],
     section[data-testid="stSidebar"] div[data-testid="stAlert"] {
-        background-color: #ffffff !important;
-        border: 1.5px solid #cbd5e1 !important;
-        color: #111827 !important;
+        background-color: #1e293b !important;
+        border: 1.5px solid #475569 !important;
+        color: #f8fafc !important;
     }
     div[data-testid="stAlert"] p,
     div[data-testid="stAlert"] li,
@@ -1217,12 +1218,12 @@ if is_dark:
     section[data-testid="stSidebar"] div[data-testid="stAlert"] strong,
     section[data-testid="stSidebar"] div[data-testid="stAlert"] b,
     section[data-testid="stSidebar"] div[data-testid="stAlert"] div {
-        color: #111827 !important;
-        -webkit-text-fill-color: #111827 !important;
+        color: #f8fafc !important;
+        -webkit-text-fill-color: #f8fafc !important;
     }
     div[data-testid="stAlert"] code {
-        background-color: #f1f5f9 !important;
-        color: #0369a1 !important;
+        background-color: #0f172a !important;
+        color: #38bdf8 !important;
     }
     """
 else:
@@ -2574,7 +2575,7 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
                 wed_banned = is_wed_afternoon_banned(d, p) or is_wed_afternoon_banned(orig_day, orig_period)
                 tgt_dup = is_tgt_in_cart(cell_tgt_date, d, p)
                 cell_past = is_lesson_in_past(cell_tgt_date, p)
-                past_badge_html = "<div class='tt-badge' style='color:#000000 !important;'>⏰ 已過當下時間</div>" if cell_past else ""
+                past_badge_html = "<div class='tt-badge'>⏰ 已過當下時間</div>" if cell_past else ""
                 a_busy = len(find_teacher_lessons(df_all, teacher_a, d, p)) > 0
 
                 with row_cols[di + 1]:
@@ -2594,8 +2595,8 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
                                 )
                                 btn_lbl, key_pfx = "強行調課", "dlg_empty_ban"
                             else:
-                                p8_badge = "<div class='tt-badge' style='color:#000000 !important;'>⚠️ 鐘點費不同</div>" if diff_p8 else ""
-                                dup_badge = "<div class='tt-badge' style='color:#000000 !important;'>⚠️ 已選過此時間</div>" if tgt_dup else ""
+                                p8_badge = "<div class='tt-badge'>⚠️ 鐘點費不同</div>" if diff_p8 else ""
+                                dup_badge = "<div class='tt-badge'>⚠️ 已選過此時間</div>" if tgt_dup else ""
                                 st.markdown(
                                     f"<div class='tt-card tt-empty'><div class='tt-meta'>無排課</div>{p8_badge}{dup_badge}{past_badge_html}</div>",
                                     unsafe_allow_html=True,
