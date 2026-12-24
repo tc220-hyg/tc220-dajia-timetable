@@ -1090,97 +1090,74 @@ with st.sidebar:
                         rem_m, rem_s = divmod(rem_sec, 60)
                         st.error(f"🔒 此帳號目前鎖定中，請等待 **{rem_m} 分 {rem_s} 秒** 後再試。")
                     else:
-                        admin_u = st.secrets.get("ADMIN_USERNAME", "t1112")
-                        admin_p = st.secrets.get("ADMIN_PASSWORD", "841020")
+                        matched = []
+                        user_exists_in_sheet = False
+                        sheet_err = None
+                        try:
+                            accs = load_hr_accounts()
+                            in_hash = hash_password(p)
+                            for r in accs:
+                                if str(r.get("帳號", "")).strip().lower() == u.lower():
+                                    user_exists_in_sheet = True
+                                    stored_p = str(r.get("密碼", "")).strip()
+                                    if stored_p in (p, in_hash):
+                                        matched.append(r)
+                        except Exception as e:
+                            sheet_err = str(e)
 
-                        if u == admin_u and p == admin_p:
+                        if sheet_err:
+                            st.error(f"讀取『{ACCOUNT_SHEET_NAME}』失敗：{sheet_err}")
+                        elif matched:
                             clear_login_failure(u)
                             st.session_state.auth_user = u
-                            admin_t_name = ""
-                            if "教師代碼" in df_total.columns:
+                            acc_name = str(matched[0].get("姓名", "")).strip()
+                            if not acc_name and "教師代碼" in df_total.columns:
                                 t_sub = df_total[df_total["教師代碼"].str.strip().str.lower() == u.lower()]
                                 if len(t_sub) > 0:
-                                    admin_t_name = str(t_sub.iloc[0]["教師姓名"]).strip()
-                            st.session_state.auth_name = admin_t_name or "最高管理員"
-                            st.session_state.auth_role = "最高管理員"
+                                    acc_name = str(t_sub.iloc[0]["教師姓名"]).strip()
+                            st.session_state.auth_name = acc_name
+                            st.session_state.auth_role = str(
+                                matched[0].get("角色", "人事")
+                            ).strip() or "人事"
                             st.session_state.last_activity_ts = datetime.now(TW_TZ).timestamp()
-                            st.session_state.login_greeting = get_greeting_by_time(st.session_state.auth_name)
-                            log_login_event(u, st.session_state.auth_name, "最高管理員", "成功")
-                            if admin_t_name:
+                            st.session_state.login_greeting = get_greeting_by_time(acc_name or u)
+                            log_login_event(u, acc_name or u, st.session_state.auth_role, "成功")
+                            if acc_name:
                                 st.session_state["swap_dept_a"] = "全部科別"
-                                st.session_state["swap_teacher_a"] = admin_t_name
+                                st.session_state["swap_teacher_a"] = acc_name
                                 st.session_state["q_dept"] = "全部科別"
-                                st.session_state["q_teacher"] = admin_t_name
+                                st.session_state["q_teacher"] = acc_name
                             st.rerun()
-                        else:
-                            matched = []
-                            user_exists_in_sheet = False
-                            sheet_err = None
-                            try:
-                                accs = load_hr_accounts()
-                                in_hash = hash_password(p)
-                                for r in accs:
-                                    if str(r.get("帳號", "")).strip().lower() == u.lower():
-                                        user_exists_in_sheet = True
-                                        stored_p = str(r.get("密碼", "")).strip()
-                                        if stored_p in (p, in_hash):
-                                            matched.append(r)
-                            except Exception as e:
-                                sheet_err = str(e)
-
-                            if sheet_err:
-                                st.error(f"讀取『{ACCOUNT_SHEET_NAME}』失敗：{sheet_err}")
-                            elif matched:
+                        elif user_exists_in_sheet:
+                            hint = record_login_failure(u)
+                            log_login_event(u, "", "未知", "失敗(密碼不符)")
+                            st.error(f"找到帳號「{u}」，但密碼不符。{hint}")
+                        elif "教師代碼" in df_total.columns:
+                            t_match = df_total[df_total["教師代碼"].str.strip().str.lower() == u.lower()]
+                            if len(t_match) > 0 and p == u:
                                 clear_login_failure(u)
+                                t_name = str(t_match.iloc[0]["教師姓名"]).strip()
                                 st.session_state.auth_user = u
-                                acc_name = str(matched[0].get("姓名", "")).strip()
-                                if not acc_name and "教師代碼" in df_total.columns:
-                                    t_sub = df_total[df_total["教師代碼"].str.strip().str.lower() == u.lower()]
-                                    if len(t_sub) > 0:
-                                        acc_name = str(t_sub.iloc[0]["教師姓名"]).strip()
-                                st.session_state.auth_name = acc_name
-                                st.session_state.auth_role = str(
-                                    matched[0].get("角色", "人事")
-                                ).strip() or "人事"
+                                st.session_state.auth_name = t_name
+                                st.session_state.auth_role = "教師"
                                 st.session_state.last_activity_ts = datetime.now(TW_TZ).timestamp()
-                                st.session_state.login_greeting = get_greeting_by_time(acc_name or u)
-                                log_login_event(u, acc_name or u, st.session_state.auth_role, "成功")
-                                if acc_name:
-                                    st.session_state["swap_dept_a"] = "全部科別"
-                                    st.session_state["swap_teacher_a"] = acc_name
-                                    st.session_state["q_dept"] = "全部科別"
-                                    st.session_state["q_teacher"] = acc_name
+                                st.session_state.login_greeting = get_greeting_by_time(t_name)
+                                log_login_event(u, t_name, "教師", "成功")
+                                st.session_state["swap_dept_a"] = "全部科別"
+                                st.session_state["swap_teacher_a"] = t_name
+                                st.session_state["q_dept"] = "全部科別"
+                                st.session_state["q_teacher"] = t_name
                                 st.rerun()
-                            elif user_exists_in_sheet:
+                            elif len(t_match) > 0:
                                 hint = record_login_failure(u)
-                                log_login_event(u, "", "未知", "失敗(密碼不符)")
-                                st.error(f"找到帳號「{u}」，但密碼不符。{hint}")
-                            elif "教師代碼" in df_total.columns:
-                                t_match = df_total[df_total["教師代碼"].str.strip().str.lower() == u.lower()]
-                                if len(t_match) > 0 and p == u:
-                                    clear_login_failure(u)
-                                    t_name = str(t_match.iloc[0]["教師姓名"]).strip()
-                                    st.session_state.auth_user = u
-                                    st.session_state.auth_name = t_name
-                                    st.session_state.auth_role = "教師"
-                                    st.session_state.last_activity_ts = datetime.now(TW_TZ).timestamp()
-                                    st.session_state.login_greeting = get_greeting_by_time(t_name)
-                                    log_login_event(u, t_name, "教師", "成功")
-                                    st.session_state["swap_dept_a"] = "全部科別"
-                                    st.session_state["swap_teacher_a"] = t_name
-                                    st.session_state["q_dept"] = "全部科別"
-                                    st.session_state["q_teacher"] = t_name
-                                    st.rerun()
-                                elif len(t_match) > 0:
-                                    hint = record_login_failure(u)
-                                    log_login_event(u, str(t_match.iloc[0]["教師姓名"]).strip(), "教師", "失敗(密碼錯誤)")
-                                    st.error(f"教師密碼錯誤（預設密碼與職編相同）。{hint}")
-                                else:
-                                    hint = record_login_failure(u)
-                                    st.error(f"查無帳號「{u}」。{hint}")
+                                log_login_event(u, str(t_match.iloc[0]["教師姓名"]).strip(), "教師", "失敗(密碼錯誤)")
+                                st.error(f"教師密碼錯誤（預設密碼與職編相同）。{hint}")
                             else:
                                 hint = record_login_failure(u)
-                                st.error(f"帳號或密碼錯誤。{hint}")
+                                st.error(f"查無帳號「{u}」。{hint}")
+                        else:
+                            hint = record_login_failure(u)
+                            st.error(f"帳號或密碼錯誤。{hint}")
 
             with st.popover("❓ 忘記密碼"):
                 st.caption("請輸入您的「職編」與「姓名」驗證，驗證成功將重設密碼為預設值（與職編相同）。")
