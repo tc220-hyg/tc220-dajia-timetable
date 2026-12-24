@@ -3188,7 +3188,12 @@ with tab_swap:
         with fc3:
             leave_start = st.date_input("請假起日（已自動對應）", value=auto_start)
         with fc4:
-            leave_end = st.date_input("請假迄日（已自動對應）", value=auto_end)
+            safe_end_val = auto_end if auto_end >= leave_start else leave_start
+            leave_end = st.date_input(
+                "請假迄日（已自動對應）",
+                value=safe_end_val,
+                min_value=leave_start,
+            )
 
         auth_n_now = st.session_state.get("auth_name", "").strip()
         is_for_other = bool(
