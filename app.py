@@ -712,14 +712,22 @@ def load_system_flags():
         "enable_swap": True,
         "enable_teacher_query": True,
         "enable_class_query": True,
+        "allow_theme_switch": False,
+        "default_theme": "☀️ 淺色模式",
     }
     try:
         ws = get_gsheet_workbook().worksheet(CONFIG_SHEET_NAME)
         for r in ws.get_all_records():
             k = str(r.get("設定鍵", "")).strip()
-            v = str(r.get("設定值", "ON")).strip().upper()
-            if k in defaults:
-                defaults[k] = v == "ON"
+            raw_v = str(r.get("設定值", "")).strip()
+            v = raw_v.upper()
+            if k == "default_theme":
+                if "深色" in raw_v or v == "DARK":
+                    defaults["default_theme"] = "🌙 深色模式"
+                else:
+                    defaults["default_theme"] = "☀️ 淺色模式"
+            elif k in defaults:
+                defaults[k] = (v == "ON")
     except Exception:
         pass
     return defaults
@@ -959,13 +967,21 @@ if st.session_state.get("auth_user"):
 # ---------- 側邊欄：主題切換 + 字體自訂 + 登入 + 個人調代課紀錄 ----------
 with st.sidebar:
     st.header("🎨 顯示設定")
-    theme_mode = st.radio(
-        "介面主題",
-        ["☀️ 淺色模式", "🌙 深色模式"],
-        horizontal=True,
-        index=0,
-        key="theme_mode",
-    )
+    _allow_theme = sys_flags.get("allow_theme_switch", False)
+    _default_theme = sys_flags.get("default_theme", "☀️ 淺色模式")
+    if _allow_theme:
+        if "theme_mode" not in st.session_state:
+            st.session_state["theme_mode"] = _default_theme
+        theme_mode = st.radio(
+            "介面主題",
+            ["☀️ 淺色模式", "🌙 深色模式"],
+            horizontal=True,
+            key="theme_mode",
+        )
+    else:
+        theme_mode = _default_theme
+        st.session_state["theme_mode"] = _default_theme
+        st.caption(f"🔒 目前主題：**{_default_theme}**（由最高管理員統一設定）")
     is_dark = "深色" in theme_mode
 
     font_choice = st.selectbox(
@@ -3609,22 +3625,42 @@ if st.session_state.get("auth_role") != "教師":
 
     if "⚙️ 系統功能開關" in tab_map:
         with tab_map["⚙️ 系統功能開關"]:
-            st.caption("切換開關後按「儲存設定」，所有使用者將在 15 秒內同步生效。")
+            st.caption("切換開關後按「儲存設定」，所有使用者將在 15 秒內同步生效。（僅最高管理員可見）")
             new_swap = st.toggle("啟用「調代課查詢及出單」", value=sys_flags["enable_swap"])
             new_teacher = st.toggle("啟用「各科教師課表查詢」", value=sys_flags["enable_teacher_query"])
             new_class = st.toggle("啟用「各班級課表查詢」", value=sys_flags["enable_class_query"])
+            st.divider()
+            st.markdown("##### 🎨 外觀主題權限（Feature Flag）")
+            new_allow_theme = st.toggle(
+                "允許一般使用者自行切換淺色／深色模式",
+                value=sys_flags.get("allow_theme_switch", False),
+            )
+            _cur_def_idx = 1 if "深色" in sys_flags.get("default_theme", "☀️ 淺色模式") else 0
+            new_default_theme = st.radio(
+                "系統預設主題（關閉使用者自行切換時，全站強制套用此主題）",
+                ["☀️ 淺色模式", "🌙 深色模式"],
+                index=_cur_def_idx,
+                horizontal=True,
+                key="cfg_default_theme",
+            )
             if st.button("💾 儲存功能開關設定", type="primary"):
                 try:
-                    ws_cfg = get_gsheet_workbook().worksheet(CONFIG_SHEET_NAME)
+                    ws_cfg = get_or_create_worksheet(
+                        get_gsheet_workbook(),
+                        CONFIG_SHEET_NAME,
+                        ["設定鍵", "設定值", "說明"],
+                    )
                     ws_cfg.clear()
                     ws_cfg.append_rows([
                         ["設定鍵", "設定值", "說明"],
                         ["enable_swap", "ON" if new_swap else "OFF", "調代課查詢及出單"],
                         ["enable_teacher_query", "ON" if new_teacher else "OFF", "各科教師課表查詢"],
                         ["enable_class_query", "ON" if new_class else "OFF", "各班級課表查詢"],
+                        ["allow_theme_switch", "ON" if new_allow_theme else "OFF", "允許使用者自行切換淺色/深色模式"],
+                        ["default_theme", "DARK" if "深色" in new_default_theme else "LIGHT", "系統預設主題(LIGHT/DARK)"],
                     ])
                     load_system_flags.clear()
-                    st.success("✅ 功能開關已更新！")
+                    st.success("✅ 功能開關與主題權限已更新！")
                     st.rerun()
                 except Exception as e:
                     st.error(f"寫入『{CONFIG_SHEET_NAME}』失敗：{e}")
