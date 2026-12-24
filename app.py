@@ -2913,9 +2913,46 @@ def show_download_confirm_dialog(
         )
 
 
-# ---------- 登入時段問候語提示 ----------
+# ---------- 登入時段問候語提示（置中浮動，2 秒後自動消失） ----------
 if st.session_state.get("login_greeting"):
-    st.toast(st.session_state.pop("login_greeting"), icon="👋")
+    _greet_msg = html.escape(st.session_state.pop("login_greeting"))
+    _greet_bg = "#1e293b" if is_dark else "#ffffff"
+    _greet_txt = "#f8fafc" if is_dark else "#0f172a"
+    _greet_bdr = "#38bdf8" if is_dark else "#0969da"
+    st.markdown(
+        f"""
+        <style>
+        @keyframes greetFadeOut {{
+            0%   {{ opacity: 0; transform: translate(-50%, -50%) scale(0.92); }}
+            12%  {{ opacity: 1; transform: translate(-50%, -50%) scale(1); }}
+            80%  {{ opacity: 1; transform: translate(-50%, -50%) scale(1); }}
+            100% {{ opacity: 0; transform: translate(-50%, -50%) scale(0.96); visibility: hidden; pointer-events: none; }}
+        }}
+        .center-greet-toast {{
+            position: fixed;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            z-index: 999999;
+            background: {_greet_bg};
+            color: {_greet_txt};
+            border: 2px solid {_greet_bdr};
+            border-radius: 16px;
+            padding: 22px 36px;
+            font-size: 1.35em;
+            font-weight: 800;
+            text-align: center;
+            box-shadow: 0 18px 42px rgba(0, 0, 0, 0.28);
+            animation: greetFadeOut 2.2s ease-in-out forwards;
+            pointer-events: none;
+            white-space: nowrap;
+            max-width: 92vw;
+        }}
+        </style>
+        <div class="center-greet-toast">👋 {_greet_msg}</div>
+        """,
+        unsafe_allow_html=True,
+    )
 
 # ---------- 三大功能頁籤 ----------
 tab_swap, tab_teacher, tab_class = st.tabs([
