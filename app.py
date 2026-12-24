@@ -217,6 +217,23 @@ def apply_dialog_theme_force():
 
 
 # ---------- 密碼雜湊與裝置解析輔助函數 ----------
+def get_greeting_by_time(name: str, now_dt: datetime = None) -> str:
+    if now_dt is None:
+        now_dt = datetime.now(TW_TZ)
+    h = now_dt.hour
+    if 5 <= h < 10:
+        greet = "早安"
+        wish = "祝您今天教學順心、充滿活力！"
+    elif 10 <= h < 16:
+        greet = "午安"
+        wish = "記得適時休息、補充水分喔！"
+    else:
+        greet = "晚安"
+        wish = "今天辛苦了，早點休息喔！"
+    display = f"{name} 老師" if name and name != "最高管理員" else (name or "老師")
+    return f"{greet}，{display}！{wish}"
+
+
 def hash_password(raw_pwd: str) -> str:
     return hashlib.sha256(f"djsh_salt_{raw_pwd.strip()}".encode("utf-8")).hexdigest()
 
@@ -981,7 +998,7 @@ with st.sidebar:
     else:
         theme_mode = _default_theme
         st.session_state["theme_mode"] = _default_theme
-        st.caption(f"🔒 目前主題：**{_default_theme}**（由最高管理員統一設定）")
+        st.caption(f"🔒 目前主題：**{_default_theme}**")
     is_dark = "深色" in theme_mode
 
     font_choice = st.selectbox(
@@ -1032,9 +1049,20 @@ with st.sidebar:
                         if u == admin_u and p == admin_p:
                             clear_login_failure(u)
                             st.session_state.auth_user = u
-                            st.session_state.auth_name = "最高管理員"
+                            admin_t_name = ""
+                            if "教師代碼" in df_total.columns:
+                                t_sub = df_total[df_total["教師代碼"].str.strip().str.lower() == u.lower()]
+                                if len(t_sub) > 0:
+                                    admin_t_name = str(t_sub.iloc[0]["教師姓名"]).strip()
+                            st.session_state.auth_name = admin_t_name or "最高管理員"
                             st.session_state.auth_role = "最高管理員"
                             st.session_state.last_activity_ts = datetime.now(TW_TZ).timestamp()
+                            st.session_state.login_greeting = get_greeting_by_time(st.session_state.auth_name)
+                            if admin_t_name:
+                                st.session_state["swap_dept_a"] = "全部科別"
+                                st.session_state["swap_teacher_a"] = admin_t_name
+                                st.session_state["q_dept"] = "全部科別"
+                                st.session_state["q_teacher"] = admin_t_name
                             st.rerun()
                         else:
                             matched = []
@@ -1067,6 +1095,7 @@ with st.sidebar:
                                     matched[0].get("角色", "人事")
                                 ).strip() or "人事"
                                 st.session_state.last_activity_ts = datetime.now(TW_TZ).timestamp()
+                                st.session_state.login_greeting = get_greeting_by_time(acc_name or u)
                                 if acc_name:
                                     st.session_state["swap_dept_a"] = "全部科別"
                                     st.session_state["swap_teacher_a"] = acc_name
@@ -1085,6 +1114,7 @@ with st.sidebar:
                                     st.session_state.auth_name = t_name
                                     st.session_state.auth_role = "教師"
                                     st.session_state.last_activity_ts = datetime.now(TW_TZ).timestamp()
+                                    st.session_state.login_greeting = get_greeting_by_time(t_name)
                                     st.session_state["swap_dept_a"] = "全部科別"
                                     st.session_state["swap_teacher_a"] = t_name
                                     st.session_state["q_dept"] = "全部科別"
@@ -1132,6 +1162,7 @@ with st.sidebar:
                 st.success(f"已登入：**{disp_name}**（{disp_user}｜{disp_role}）")
             else:
                 st.success(f"已登入：**{disp_user}**（{disp_role}）")
+            st.caption(get_greeting_by_time(disp_name or disp_user))
             st.caption("⏳ 閒置超過 5 分鐘將自動登出。")
 
             with st.expander("🔑 修改密碼"):
@@ -2881,6 +2912,10 @@ def show_download_confirm_dialog(
             args=("下載Word調代課單(未通知)", form_teacher, leave_type, leave_start, leave_end, items, False),
         )
 
+
+# ---------- 登入時段問候語提示 ----------
+if st.session_state.get("login_greeting"):
+    st.toast(st.session_state.pop("login_greeting"), icon="👋")
 
 # ---------- 三大功能頁籤 ----------
 tab_swap, tab_teacher, tab_class = st.tabs([
