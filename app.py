@@ -107,13 +107,18 @@ def apply_dialog_theme_force():
         div[role="dialog"] h4, div[role="dialog"] h5,
         div[role="dialog"] p, div[role="dialog"] label,
         div[role="dialog"] small, div[role="dialog"] strong, div[role="dialog"] b,
+        div[role="dialog"] div[data-testid="stWidgetLabel"],
         div[role="dialog"] div[data-testid="stWidgetLabel"] *,
+        div[role="dialog"] div[data-testid="stDateInput"] label,
+        div[role="dialog"] div[data-testid="stDateInput"] label *,
         div[role="dialog"] div[data-testid="stCaptionContainer"],
         div[role="dialog"] div[data-testid="stCaptionContainer"] *,
         div[role="dialog"] div[data-testid="stCheckbox"] label *,
         div[role="dialog"] div[data-testid="stMarkdownContainer"] p,
         div[role="dialog"] div[data-testid="stMarkdownContainer"] span,
-        div[role="dialog"] div[data-testid="stMarkdownContainer"] div {{
+        div[role="dialog"] div[data-testid="stMarkdownContainer"] div,
+        div[role="dialog"] div[data-testid="stMarkdownContainer"] b,
+        div[role="dialog"] div[data-testid="stMarkdownContainer"] strong {{
             color: {dtxt} !important;
             -webkit-text-fill-color: {dtxt} !important;
         }}
@@ -2500,24 +2505,36 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
     if mode_key not in st.session_state:
         st.session_state[mode_key] = "調課"
 
-    st.markdown("<div class='swap-mode-banner'>👇 請先選擇處理方式（必選）：</div>", unsafe_allow_html=True)
+    def _set_dlg_mode(new_mode: str):
+        st.session_state[mode_key] = new_mode
+
+    cur_mode = st.session_state[mode_key]
+    st.markdown(
+        f"<div class='swap-mode-banner' style='color:{_dlg_txt_c} !important;-webkit-text-fill-color:{_dlg_txt_c} !important;'>"
+        f"👇 請先選擇處理方式（必選）｜目前選取："
+        f"<span style='background:#0969da;color:#ffffff !important;-webkit-text-fill-color:#ffffff !important;padding:2px 10px;border-radius:6px;margin-left:4px;'>{cur_mode}</span>"
+        f"</div>",
+        unsafe_allow_html=True,
+    )
     m_col1, m_col2, m_col3 = st.columns([2, 2, 1])
     with m_col1:
-        if st.button(
-            "🔄 調課（與同班其他老師對調）",
-            type="primary" if st.session_state[mode_key] == "調課" else "secondary",
+        st.button(
+            "✅ 🔄 調課（與同班其他老師對調）" if cur_mode == "調課" else "🔄 調課（與同班其他老師對調）",
+            type="primary" if cur_mode == "調課" else "secondary",
             use_container_width=True,
             key=f"{mode_key}_swap",
-        ):
-            st.session_state[mode_key] = "調課"
+            on_click=_set_dlg_mode,
+            args=("調課",),
+        )
     with m_col2:
-        if st.button(
-            "🙋 代課（直接選老師幫忙代課）",
-            type="primary" if st.session_state[mode_key] == "代課" else "secondary",
+        st.button(
+            "✅ 🙋 代課（直接選老師幫忙代課）" if cur_mode == "代課" else "🙋 代課（直接選老師幫忙代課）",
+            type="primary" if cur_mode == "代課" else "secondary",
             use_container_width=True,
             key=f"{mode_key}_sub",
-        ):
-            st.session_state[mode_key] = "代課"
+            on_click=_set_dlg_mode,
+            args=("代課",),
+        )
     with m_col3:
         if st.button(
             "✖️ 退出",
@@ -2565,7 +2582,7 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
                 render_noon_line()
             row_cols = st.columns([0.85] + [2] * 5)
             row_cols[0].markdown(
-                f"<div style='padding-top:24px;font-weight:700;text-align:center;'>{p}</div>",
+                f"<div style='padding-top:24px;font-weight:700;text-align:center;color:{_dlg_txt_c} !important;-webkit-text-fill-color:{_dlg_txt_c} !important;'>{p}</div>",
                 unsafe_allow_html=True,
             )
             for di, d in enumerate(DAYS):
