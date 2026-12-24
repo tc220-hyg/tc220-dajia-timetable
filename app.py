@@ -31,6 +31,7 @@ AUDIT_SHEET_NAME = "課表異動紀錄"
 TEACHER_SWAP_LOG_SHEET = "調代課紀錄"
 FEEDBACK_SHEET_NAME = "意見回饋"
 NOTIFY_SHEET_NAME = "調課通知"
+LOGIN_LOG_SHEET_NAME = "登入紀錄"
 
 LOG_HEADERS = [
     "時間", "動作", "教師姓名", "假別", "節數",
@@ -45,6 +46,10 @@ FEEDBACK_HEADERS = ["時間", "教師姓名/帳號", "問題分類", "意見內�
 NOTIFY_HEADERS = [
     "通知時間", "被通知教師職編", "被通知教師姓名",
     "申請教師", "原課程", "調入/對調課程", "類型", "狀態",
+]
+LOGIN_LOG_HEADERS = [
+    "登入時間", "帳號/職編", "姓名", "角色", "狀態",
+    "來源IP", "裝置摘要", "完整裝置資訊",
 ]
 
 # 閒置自動登出秒數（5 分鐘 = 300 秒）
@@ -750,6 +755,48 @@ def load_system_flags():
     return defaults
 
 
+def log_login_event(user_code: str, user_name: str, role: str, status: str = "成功"):
+    now_str = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M:%S")
+    ip, ua = get_client_info()
+    dev_summary = parse_device_summary(ua)
+    try:
+        sh = get_gsheet_workbook()
+        ws = get_or_create_worksheet(sh, LOGIN_LOG_SHEET_NAME, LOGIN_LOG_HEADERS)
+        ws.append_row([
+            now_str, user_code.strip(), user_name.strip(), role.strip(),
+            status, ip, dev_summary, ua[:200],
+        ])
+        load_login_logs.clear()
+    except Exception:
+        pass
+
+
+@st.cache_data(ttl=15)
+def load_login_logs():
+    sh = get_gsheet_workbook()
+    try:
+        ws = sh.worksheet(LOGIN_LOG_SHEET_NAME)
+    except gspread.WorksheetNotFound:
+        return []
+    all_rows = ws.get_all_values()
+    if not all_rows:
+        return []
+    first_row = [c.strip() for c in all_rows[0]]
+    if "登入時間" in first_row and "帳號/職編" in first_row:
+        headers = first_row
+        data_rows = all_rows[1:]
+    else:
+        headers = LOGIN_LOG_HEADERS
+        data_rows = all_rows
+    records = []
+    for r in data_rows:
+        if not any(cell.strip() for cell in r):
+            continue
+        padded = r + [""] * max(0, len(headers) - len(r))
+        records.append({headers[i]: padded[i].strip() for i in range(len(headers))})
+    return records
+
+
 @st.cache_data(ttl=15)
 def load_download_logs():
     ws = get_gsheet_workbook().worksheet(LOG_SHEET_NAME)
@@ -1058,6 +1105,7 @@ with st.sidebar:
                             st.session_state.auth_role = "最高管理員"
                             st.session_state.last_activity_ts = datetime.now(TW_TZ).timestamp()
                             st.session_state.login_greeting = get_greeting_by_time(st.session_state.auth_name)
+                            log_login_event(u, st.session_state.auth_name, "最高管理員", "成功")
                             if admin_t_name:
                                 st.session_state["swap_dept_a"] = "全部科別"
                                 st.session_state["swap_teacher_a"] = admin_t_name
@@ -1096,6 +1144,7 @@ with st.sidebar:
                                 ).strip() or "人事"
                                 st.session_state.last_activity_ts = datetime.now(TW_TZ).timestamp()
                                 st.session_state.login_greeting = get_greeting_by_time(acc_name or u)
+                                log_login_event(u, acc_name or u, st.session_state.auth_role, "成功")
                                 if acc_name:
                                     st.session_state["swap_dept_a"] = "全部科別"
                                     st.session_state["swap_teacher_a"] = acc_name
@@ -1104,6 +1153,7 @@ with st.sidebar:
                                 st.rerun()
                             elif user_exists_in_sheet:
                                 hint = record_login_failure(u)
+                                log_login_event(u, "", "未知", "失敗(密碼不符)")
                                 st.error(f"找到帳號「{u}」，但密碼不符。{hint}")
                             elif "教師代碼" in df_total.columns:
                                 t_match = df_total[df_total["教師代碼"].str.strip().str.lower() == u.lower()]
@@ -1115,6 +1165,7 @@ with st.sidebar:
                                     st.session_state.auth_role = "教師"
                                     st.session_state.last_activity_ts = datetime.now(TW_TZ).timestamp()
                                     st.session_state.login_greeting = get_greeting_by_time(t_name)
+                                    log_login_event(u, t_name, "教師", "成功")
                                     st.session_state["swap_dept_a"] = "全部科別"
                                     st.session_state["swap_teacher_a"] = t_name
                                     st.session_state["q_dept"] = "全部科別"
@@ -1122,6 +1173,7 @@ with st.sidebar:
                                     st.rerun()
                                 elif len(t_match) > 0:
                                     hint = record_login_failure(u)
+                                    log_login_event(u, str(t_match.iloc[0]["教師姓名"]).strip(), "教師", "失敗(密碼錯誤)")
                                     st.error(f"教師密碼錯誤（預設密碼與職編相同）。{hint}")
                                 else:
                                     hint = record_login_failure(u)
@@ -3449,6 +3501,7 @@ if st.session_state.get("auth_role") != "教師":
 
         tab_names = [
             "📤 課表上傳與分析",
+            "🔐 登入紀錄",
             "📥 下載紀錄查詢",
             "✏️ 變更課程／授課老師",
             "📝 課表異動紀錄",
@@ -3592,6 +3645,35 @@ if st.session_state.get("auth_role") != "教師":
                         st.error(f"產生 Excel 失敗：{e}")
             else:
                 st.info("👆 請在上方任一區塊上傳課表檔案，系統將自動分析並顯示預覽。")
+
+    if "🔐 登入紀錄" in tab_map:
+        with tab_map["🔐 登入紀錄"]:
+            st.markdown("#### 🔐 使用者登入來源紀錄（IP 與裝置）")
+            try:
+                l_logs = load_login_logs()
+                if not l_logs:
+                    st.info("目前尚無任何登入紀錄。")
+                else:
+                    df_ll = pd.DataFrame(l_logs)
+                    l_kw = st.text_input("關鍵字搜尋（帳號／姓名／IP／裝置）", key="login_log_kw")
+                    if l_kw.strip():
+                        mask = (
+                            df_ll.astype(str)
+                            .apply(lambda col: col.str.contains(l_kw.strip(), case=False, na=False))
+                            .any(axis=1)
+                        )
+                        df_ll = df_ll[mask]
+                    df_ll = df_ll.iloc[::-1].reset_index(drop=True)
+                    st.dataframe(df_ll, use_container_width=True)
+                    csv_ll = df_ll.to_csv(index=False).encode("utf-8-sig")
+                    st.download_button(
+                        "📊 一鍵匯出登入紀錄 CSV",
+                        data=csv_ll,
+                        file_name=f"系統登入紀錄_{now_tw.strftime('%Y%m%d')}.csv",
+                        mime="text/csv",
+                    )
+            except Exception as e:
+                st.warning(f"讀取『{LOGIN_LOG_SHEET_NAME}』失敗：{e}")
 
     if "📥 下載紀錄查詢" in tab_map:
         with tab_map["📥 下載紀錄查詢"]:
