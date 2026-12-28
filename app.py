@@ -26,6 +26,8 @@ import struct
 import threading
 import zlib
 import streamlit.components.v1 as components
+import hashlib
+import streamlit as st
 
 st.set_page_config(
     page_title="臺中市立大甲高中 115-1 課表查詢與調代課系統",
@@ -480,7 +482,8 @@ def get_user_display_title(
 
 def hash_password(raw_pwd: str) -> str:
     clean_pwd = str(raw_pwd).replace("\u3000", "").strip()
-    return hashlib.sha256(f"djsh_salt_{clean_pwd}".encode("utf-8")).hexdigest()
+    salt = st.secrets["PASSWORD_SALT"]
+    return hashlib.sha256(f"{salt}{clean_pwd}".encode("utf-8")).hexdigest()
 
 
 def parse_device_summary(ua: str) -> str:
