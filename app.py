@@ -2,7 +2,10 @@ from datetime import date, datetime, time, timedelta, timezone
 import hashlib
 import html
 from io import BytesIO
+import posixpath
 import re
+import xml.etree.ElementTree as ET
+import zipfile
 from docx import Document
 from docx.enum.table import WD_ALIGN_VERTICAL, WD_ROW_HEIGHT_RULE, WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -506,11 +509,16 @@ def clear_auth_session():
     st.session_state.last_teacher_a = "請選擇"
     st.session_state.swap_alert = None
     for k in (
-        "auth_user", "auth_name", "auth_role",
+        "auth_user", "auth_name", "auth_role", "preview_role",
         "swap_teacher_a", "q_teacher", "last_activity_ts",
         "active_admin_page", "perm_alert",
     ):
         st.session_state.pop(k, None)
+
+
+def _reset_preview_role():
+    """將預覽視角重設回最高權限（用於按鈕 on_click，避免 widget 實例化後修改 state 報錯）"""
+    st.session_state["preview_role"] = "最高權限"
 
 
 # ---------- Google 試算表輔助函數 ----------
@@ -584,12 +592,142 @@ def get_teacher_dept(df_all: pd.DataFrame, teacher_name: str) -> str:
 
 
 # ---------- 上傳課表解析與學年度寫入輔助函數 ----------
+def _col_letters_to_idx(cell_ref: str) -> int:
+    letters = "".join(ch for ch in cell_ref if ch.isalpha()).upper()
+    idx = 0
+    for ch in letters:
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return max(idx - 1, 0)
+
+
+def _read_xlsx_fallback(uploaded_file) -> pd.DataFrame:
+    """當環境尚未安裝 openpyxl 時，以 Python 內建 zipfile + ElementTree 讀取第一個工作表"""
+    raw_bytes = (
+        uploaded_file.getvalue()
+        if hasattr(uploaded_file, "getvalue")
+        else uploaded_file.read()
+    )
+    ns_main = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    ns_rel = {"r": "http://schemas.openxmlformats.org/package/2006/relationships"}
+    rel_id_attr = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+
+    with zipfile.ZipFile(BytesIO(raw_bytes), "r") as zf:
+        names = set(zf.namelist())
+        shared_strings = []
+        if "xl/sharedStrings.xml" in names:
+            ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for si in ss_root.findall("m:si", ns_main):
+                # 排除注音標記 rPh，避免文字重複串接
+                parts = []
+                t_direct = si.find("m:t", ns_main)
+                if t_direct is not None:
+                    parts.append(t_direct.text or "")
+                else:
+                    for r_el in si.findall("m:r", ns_main):
+                        rt = r_el.find("m:t", ns_main)
+                        if rt is not None:
+                            parts.append(rt.text or "")
+                shared_strings.append("".join(parts))
+
+        sheet_path = "xl/worksheets/sheet1.xml"
+        if "xl/workbook.xml" in names and "xl/_rels/workbook.xml.rels" in names:
+            wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+            first_sheet = wb_root.find(".//m:sheets/m:sheet", ns_main)
+            if first_sheet is not None:
+                rid = first_sheet.attrib.get(rel_id_attr, "")
+                rels_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+                for rel in rels_root.findall("r:Relationship", ns_rel):
+                    if rel.attrib.get("Id") == rid:
+                        target = rel.attrib.get("Target", "")
+                        if target.startswith("/"):
+                            norm_target = target.lstrip("/")
+                        else:
+                            norm_target = posixpath.normpath(posixpath.join("xl", target))
+                        if norm_target in names:
+                            sheet_path = norm_target
+                        break
+
+        if sheet_path not in names:
+            ws_candidates = sorted(
+                n for n in names
+                if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")
+            )
+            if not ws_candidates:
+                raise ValueError("Excel 檔案內找不到任何工作表")
+            sheet_path = ws_candidates[0]
+
+        ws_root = ET.fromstring(zf.read(sheet_path))
+        parsed_rows = []
+        max_col = 0
+        for row_el in ws_root.findall(".//m:sheetData/m:row", ns_main):
+            row_vals = {}
+            for c_el in row_el.findall("m:c", ns_main):
+                ref = c_el.attrib.get("r", "")
+                c_idx = (
+                    _col_letters_to_idx(ref)
+                    if ref
+                    else (max(row_vals.keys(), default=-1) + 1)
+                )
+                c_type = c_el.attrib.get("t", "")
+                v_el = c_el.find("m:v", ns_main)
+                val = ""
+                if c_type == "s" and v_el is not None and v_el.text is not None:
+                    s_i = int(v_el.text)
+                    val = shared_strings[s_i] if 0 <= s_i < len(shared_strings) else ""
+                elif c_type == "inlineStr":
+                    is_el = c_el.find("m:is", ns_main)
+                    if is_el is not None:
+                        t_direct = is_el.find("m:t", ns_main)
+                        if t_direct is not None:
+                            val = t_direct.text or ""
+                        else:
+                            val = "".join(
+                                (r_el.find("m:t", ns_main).text or "")
+                                for r_el in is_el.findall("m:r", ns_main)
+                                if r_el.find("m:t", ns_main) is not None
+                            )
+                elif c_type == "b" and v_el is not None and v_el.text is not None:
+                    val = "TRUE" if v_el.text == "1" else "FALSE"
+                elif v_el is not None and v_el.text is not None:
+                    val = v_el.text
+                row_vals[c_idx] = val
+                if c_idx + 1 > max_col:
+                    max_col = c_idx + 1
+            if row_vals:
+                parsed_rows.append(row_vals)
+
+    if not parsed_rows:
+        return pd.DataFrame()
+
+    table = [[rd.get(i, "") for i in range(max_col)] for rd in parsed_rows]
+    headers = [
+        str(h).strip() if str(h).strip() else f"Unnamed: {i}"
+        for i, h in enumerate(table[0])
+    ]
+    return pd.DataFrame(table[1:], columns=headers)
+
+
 def parse_uploaded_timetable(uploaded_file, block_label: str, acad_year: str) -> pd.DataFrame:
     fname = uploaded_file.name.lower()
+    if hasattr(uploaded_file, "seek"):
+        uploaded_file.seek(0)
     if fname.endswith(".csv"):
         df = pd.read_csv(uploaded_file)
+    elif fname.endswith(".xlsx"):
+        try:
+            df = pd.read_excel(uploaded_file)
+        except (ImportError, ModuleNotFoundError):
+            if hasattr(uploaded_file, "seek"):
+                uploaded_file.seek(0)
+            df = _read_xlsx_fallback(uploaded_file)
     else:
-        df = pd.read_excel(uploaded_file)
+        try:
+            df = pd.read_excel(uploaded_file)
+        except (ImportError, ModuleNotFoundError) as exc:
+            raise RuntimeError(
+                "讀取舊版 .xls 需安裝 xlrd 套件（請在 requirements.txt 加入 xlrd），"
+                "或請另存為 .xlsx / .csv 後再上傳。"
+            ) from exc
 
     df.columns = [
         str(c).replace("\ufeff", "").replace("\n", "").strip()
@@ -648,6 +786,28 @@ def build_categorized_excel_bytes(
         for label, bdf in block_dfs.items():
             if bdf is not None and len(bdf) > 0:
                 bdf.to_excel(writer, sheet_name=label[:31], index=False)
+    buf.seek(0)
+    return buf.getvalue()
+
+
+def build_categorized_csv_zip_bytes(
+    acad_year: str,
+    df_merged: pd.DataFrame,
+    block_dfs: dict,
+) -> bytes:
+    """當環境尚未安裝 openpyxl 時，改匯出含全部與分區的 UTF-8-SIG CSV 壓縮檔"""
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            f"{acad_year}_全部課表.csv",
+            df_merged.to_csv(index=False).encode("utf-8-sig"),
+        )
+        for label, bdf in block_dfs.items():
+            if bdf is not None and len(bdf) > 0:
+                zf.writestr(
+                    f"{label}.csv",
+                    bdf.to_csv(index=False).encode("utf-8-sig"),
+                )
     buf.seek(0)
     return buf.getvalue()
 
@@ -1413,6 +1573,7 @@ for k, v in {
     "login_guard": {},
     "idle_logout_msg": None,
     "perm_alert": None,
+    "preview_role": "最高權限",
     "active_admin_page": MAIN_HOME_PAGE,
 }.items():
     if k not in st.session_state:
@@ -1527,7 +1688,37 @@ with st.sidebar:
                 clear_auth_session()
                 st.rerun()
 
-        _cur_role = normalize_role(st.session_state.get("auth_role", "一般"))
+        real_role_sb = normalize_role(st.session_state.get("auth_role", "一般"))
+        st.session_state.auth_role = real_role_sb
+        if real_role_sb == "最高權限":
+            st.divider()
+            st.markdown("### 👁️ 切換檢視視角")
+            if st.session_state.get("preview_role") not in ROLE_HIERARCHY:
+                st.session_state["preview_role"] = "最高權限"
+            _cur_role = st.selectbox(
+                "選擇模擬的權限階層",
+                options=ROLE_HIERARCHY,
+                format_func=lambda r: (
+                    f"{r}（Lv.{ROLE_LEVELS[r]}｜預設）"
+                    if r == "最高權限"
+                    else f"{r}（Lv.{ROLE_LEVELS[r]}）"
+                ),
+                key="preview_role",
+            )
+            if _cur_role != "最高權限":
+                st.warning(
+                    f"目前為「**{_cur_role}（Lv.{ROLE_LEVELS[_cur_role]}）**」預覽視角（實際仍為最高權限）。"
+                )
+                st.button(
+                    "↩️ 切回最高權限",
+                    use_container_width=True,
+                    key="btn_reset_preview_sb",
+                    on_click=_reset_preview_role,
+                )
+        else:
+            st.session_state.pop("preview_role", None)
+            _cur_role = real_role_sb
+
         _perm_cfg_sb = load_role_permissions()
         _allowed_adm_sb = list(_perm_cfg_sb["tabs"].get(_cur_role, []))
         if _cur_role == "最高權限":
@@ -3402,15 +3593,39 @@ if st.session_state.get("login_greeting"):
         unsafe_allow_html=True,
     )
 
-# ---------- 讀取目前登入者動態權限與左側欄頁面選擇 ----------
-role = normalize_role(st.session_state.get("auth_role", "一般"))
-st.session_state.auth_role = role
+# ---------- 讀取目前登入者實際權限與預覽視角 ----------
+real_role = normalize_role(st.session_state.get("auth_role", "一般"))
+st.session_state.auth_role = real_role
+if real_role == "最高權限":
+    preview_role = st.session_state.get("preview_role", "最高權限")
+    if preview_role not in ROLE_HIERARCHY:
+        preview_role = "最高權限"
+        st.session_state["preview_role"] = preview_role
+    role = preview_role
+else:
+    role = real_role
+is_previewing = real_role == "最高權限" and role != "最高權限"
 role_level = ROLE_LEVELS.get(role, 1)
 user_now = st.session_state.get("auth_user", "")
 perm_cfg = load_role_permissions()
 allowed_admin_tabs = list(perm_cfg["tabs"].get(role, []))
 if role == "最高權限":
     allowed_admin_tabs.append(PERM_CONFIG_TAB_NAME)
+
+if is_previewing:
+    _pv_c1, _pv_c2 = st.columns([4.2, 1.2])
+    with _pv_c1:
+        st.info(
+            f"👁️ 目前為 **「{role}（Lv.{role_level}）」預覽視角** — "
+            "畫面選單、帳號可見範圍與管理操作皆依此階層模擬（實際登入權限仍為最高權限）。"
+        )
+    with _pv_c2:
+        st.button(
+            "↩️ 切回最高權限",
+            key="btn_reset_preview_main",
+            use_container_width=True,
+            on_click=_reset_preview_role,
+        )
 
 active_page = st.session_state.get("active_admin_page", MAIN_HOME_PAGE)
 if active_page not in [MAIN_HOME_PAGE] + allowed_admin_tabs:
@@ -3888,7 +4103,7 @@ elif active_page in allowed_admin_tabs:
         f"""
         <div class='adm-header-box'>
             <div class='adm-header-title'>🛠️ 管理後台｜{html.escape(active_page)}</div>
-            <div class='adm-header-sub'>目前登入：{html.escape(user_now)} ｜ 權限階層：<b>{html.escape(role)}（Lv.{role_level}）</b></div>
+            <div class='adm-header-sub'>目前登入：{html.escape(user_now)} ｜ 權限階層：<b>{html.escape(role)}（Lv.{role_level}）</b>{"（預覽視角｜實際：最高權限）" if is_previewing else ""}</div>
         </div>
         """,
         unsafe_allow_html=True,
@@ -4029,6 +4244,18 @@ elif active_page in allowed_admin_tabs:
                         data=excel_bytes,
                         file_name=f"{acad_year}_分區課表.xlsx",
                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True,
+                    )
+                except (ImportError, ModuleNotFoundError):
+                    st.warning("目前環境尚未安裝 `openpyxl`，已自動切換為 CSV 壓縮檔匯出；加入 `requirements.txt` 後即可直接匯出 `.xlsx`。")
+                    zip_bytes = build_categorized_csv_zip_bytes(
+                        acad_year, df_merged, parsed_blocks
+                    )
+                    st.download_button(
+                        label=f"📥 匯出分類 CSV 壓縮檔（{acad_year}_分區課表.zip）",
+                        data=zip_bytes,
+                        file_name=f"{acad_year}_分區課表.zip",
+                        mime="application/zip",
                         use_container_width=True,
                     )
                 except Exception as e:
@@ -4200,8 +4427,15 @@ elif active_page in allowed_admin_tabs:
             st.session_state.acc_alert = None
 
         manageable_roles = get_manageable_roles(role)
+        accs = []
+        accs_load_err = None
+        try:
+            accs = load_hr_accounts()
+        except Exception as e:
+            accs_load_err = e
+
         if not manageable_roles:
-            st.error("🚫 您沒有權限新增或管理帳號。")
+            st.info("ℹ️ 您目前未開放新增、調整或刪除帳號權限（僅可檢視同階及以下帳號清單）。")
         else:
             st.markdown("#### ➕ 新增帳號（密碼自動以 SHA-256 加密儲存）")
             ac1, ac2, ac3, ac4 = st.columns([1.2, 1.2, 1.2, 1.2])
@@ -4238,9 +4472,17 @@ elif active_page in allowed_admin_tabs:
                         st.session_state.acc_alert = ("error", f"❌ 建立失敗：{e}")
                         st.rerun()
 
-            if role == "最高權限":
-                st.divider()
-                if st.button("🔐 一鍵將舊明碼批次轉換為 SHA-256 加密"):
+        if role == "最高權限":
+            st.divider()
+            legacy_plain_cnt = sum(
+                1 for r in accs
+                if _clean_text(r.get("帳號", ""))
+                and _clean_text(r.get("密碼", ""))
+                and not is_sha256_hash(_clean_text(r.get("密碼", "")))
+            )
+            c_mig1, c_mig2 = st.columns([1.8, 3.0])
+            with c_mig1:
+                if st.button("🔐 一鍵將舊明碼批次轉換為 SHA-256 加密", use_container_width=True):
                     try:
                         cnt = migrate_plaintext_passwords_to_sha256(
                             operator_user=user_now,
@@ -4256,99 +4498,128 @@ elif active_page in allowed_admin_tabs:
                     except Exception as e:
                         st.session_state.acc_alert = ("error", f"❌ 轉換失敗：{e}")
                         st.rerun()
+            with c_mig2:
+                if accs_load_err is None and legacy_plain_cnt > 0:
+                    status_hint = f"目前偵測到 **{legacy_plain_cnt}** 筆舊明碼帳號待轉換。"
+                elif accs_load_err is None:
+                    status_hint = "目前所有帳號皆已完成加密，無需轉換。"
+                else:
+                    status_hint = "目前暫時無法統計待轉換筆數。"
+                st.caption(
+                    f"說明：掃描『{ACCOUNT_SHEET_NAME}』工作表，將尚未加密（非 64 碼十六進位雜湊）的舊明碼密碼批次轉換為 "
+                    "**SHA-256（加固定鹽值）單向雜湊**儲存。**使用者原本的登入密碼不會改變**，已加密過的帳號會自動略過且可重複執行；"
+                    f"轉換後試算表內無法反查原始密碼（忘記密碼須由管理者重設）。{status_hint}"
+                )
 
-            try:
-                accs = load_hr_accounts()
-                if accs:
-                    st.divider()
-                    st.markdown("#### 👥 現有帳號清單")
-                    display_rows = []
-                    for r in accs:
-                        u_item = _clean_text(r.get("帳號", ""))
-                        p_item = _clean_text(r.get("密碼", ""))
-                        n_item = _clean_text(r.get("姓名", ""))
-                        r_norm = normalize_role(r.get("角色", "一般"))
-                        t_item = _clean_text(r.get("建立時間", ""))
-                        display_rows.append({
-                            "帳號": u_item,
-                            "姓名": n_item,
-                            "權限階層": f"{r_norm} (Lv.{ROLE_LEVELS.get(r_norm, 1)})",
-                            "密碼加密狀態": "🔒 SHA-256 已加密" if is_sha256_hash(p_item) else "⚠️ 舊明碼",
-                            "建立時間": t_item,
-                        })
-                    st.dataframe(pd.DataFrame(display_rows), use_container_width=True)
+        if accs_load_err is not None:
+            st.warning(f"讀取『{ACCOUNT_SHEET_NAME}』失敗：{accs_load_err}")
+        elif accs:
+            st.divider()
+            st.markdown("#### 👥 現有帳號清單")
+            if role != "最高權限":
+                st.caption(
+                    f"依權限階層原則，僅顯示與您同階（Lv.{role_level}）及以下之帳號，無法檢視更高權限帳號。"
+                )
 
-                    # 僅允許調整／刪除權限低於自己（最高權限可管理除自己以外全部）
-                    editable_accs = []
-                    for r in accs:
-                        u_item = _clean_text(r.get("帳號", ""))
-                        r_norm = normalize_role(r.get("角色", "一般"))
-                        if not u_item or u_item.lower() == user_now.lower():
-                            continue
-                        if role == "最高權限" or (r_norm in manageable_roles and ROLE_LEVELS.get(r_norm, 1) < role_level):
-                            editable_accs.append((u_item, r_norm))
+            # 嚴格過濾：非最高權限者不得看到高於自己階層的帳號（例如 Lv.3 看不到 Lv.4、Lv.5）
+            visible_accs = []
+            for r in accs:
+                r_norm = normalize_role(r.get("角色", "一般"))
+                r_lv = ROLE_LEVELS.get(r_norm, 1)
+                if role == "最高權限" or r_lv <= role_level:
+                    visible_accs.append(r)
 
-                    if editable_accs:
-                        st.markdown("#### 🎚️ 調整帳號權限階層／刪除帳號")
-                        ed_labels = [f"{u_i}（目前：{r_i}）" for u_i, r_i in editable_accs]
-                        mc1, mc2, mc3 = st.columns([2, 1.4, 1.2])
-                        with mc1:
-                            pick_acc_idx = st.selectbox(
-                                "選擇目標帳號",
-                                range(len(editable_accs)),
-                                format_func=lambda i: ed_labels[i],
-                                key="mgr_target_acc",
-                            )
-                            target_u, target_cur_role = editable_accs[pick_acc_idx]
-                        with mc2:
-                            default_role_idx = (
-                                manageable_roles.index(target_cur_role)
-                                if target_cur_role in manageable_roles
-                                else 0
-                            )
-                            target_new_role = st.selectbox(
-                                "變更為階層",
-                                manageable_roles,
-                                index=default_role_idx,
-                                key="mgr_new_role",
-                            )
-                        with mc3:
-                            st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
-                            if st.button("💾 更新階層", use_container_width=True):
-                                try:
-                                    if update_account_role(
-                                        target_u,
-                                        target_new_role,
-                                        operator_user=user_now,
-                                        operator_role=role,
-                                    ):
-                                        st.session_state.acc_alert = (
-                                            "success",
-                                            f"✅ 已將帳號「{target_u}」調整為「{target_new_role}」。",
-                                        )
-                                    else:
-                                        st.session_state.acc_alert = ("warning", f"⚠️ 找不到帳號：{target_u}")
-                                except Exception as e:
-                                    st.session_state.acc_alert = ("error", f"❌ 更新失敗：{e}")
-                                st.rerun()
+            if not visible_accs:
+                st.info("目前沒有符合您檢視權限的帳號資料。")
+            else:
+                display_rows = []
+                for r in visible_accs:
+                    u_item = _clean_text(r.get("帳號", ""))
+                    p_item = _clean_text(r.get("密碼", ""))
+                    n_item = _clean_text(r.get("姓名", ""))
+                    r_norm = normalize_role(r.get("角色", "一般"))
+                    t_item = _clean_text(r.get("建立時間", ""))
+                    display_rows.append({
+                        "帳號": u_item,
+                        "姓名": n_item,
+                        "權限階層": f"{r_norm} (Lv.{ROLE_LEVELS.get(r_norm, 1)})",
+                        "密碼加密狀態": "🔒 SHA-256 已加密" if is_sha256_hash(p_item) else "⚠️ 舊明碼",
+                        "建立時間": t_item,
+                    })
+                st.dataframe(pd.DataFrame(display_rows), use_container_width=True)
 
-                        if st.button(f"🗑️ 刪除帳號「{target_u}」"):
-                            try:
-                                deleted = delete_user_account(
-                                    target_u,
-                                    operator_user=user_now,
-                                    operator_role=role,
-                                )
+            # 僅允許調整／刪除權限低於自己（最高權限可管理除自己以外全部）
+            editable_accs = []
+            if manageable_roles:
+                for r in visible_accs:
+                    u_item = _clean_text(r.get("帳號", ""))
+                    r_norm = normalize_role(r.get("角色", "一般"))
+                    if not u_item or u_item.lower() == user_now.lower():
+                        continue
+                    if role == "最高權限" or (
+                        r_norm in manageable_roles and ROLE_LEVELS.get(r_norm, 1) < role_level
+                    ):
+                        editable_accs.append((u_item, r_norm))
+
+            if editable_accs:
+                st.markdown("#### 🎚️ 調整帳號權限階層／刪除帳號")
+                ed_labels = [f"{u_i}（目前：{r_i}）" for u_i, r_i in editable_accs]
+                mc1, mc2, mc3 = st.columns([2, 1.4, 1.2])
+                with mc1:
+                    pick_acc_idx = st.selectbox(
+                        "選擇目標帳號",
+                        range(len(editable_accs)),
+                        format_func=lambda i: ed_labels[i],
+                        key="mgr_target_acc",
+                    )
+                    target_u, target_cur_role = editable_accs[pick_acc_idx]
+                with mc2:
+                    default_role_idx = (
+                        manageable_roles.index(target_cur_role)
+                        if target_cur_role in manageable_roles
+                        else 0
+                    )
+                    target_new_role = st.selectbox(
+                        "變更為階層",
+                        manageable_roles,
+                        index=default_role_idx,
+                        key="mgr_new_role",
+                    )
+                with mc3:
+                    st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
+                    if st.button("💾 更新階層", use_container_width=True):
+                        try:
+                            if update_account_role(
+                                target_u,
+                                target_new_role,
+                                operator_user=user_now,
+                                operator_role=role,
+                            ):
                                 st.session_state.acc_alert = (
-                                    ("success", f"🗑️ 已成功刪除帳號：{target_u}")
-                                    if deleted
-                                    else ("warning", f"⚠️ 找不到帳號：{target_u}")
+                                    "success",
+                                    f"✅ 已將帳號「{target_u}」調整為「{target_new_role}」。",
                                 )
-                            except Exception as e:
-                                st.session_state.acc_alert = ("error", f"❌ 刪除失敗：{e}")
-                            st.rerun()
-            except Exception as e:
-                st.warning(f"讀取『{ACCOUNT_SHEET_NAME}』失敗：{e}")
+                            else:
+                                st.session_state.acc_alert = ("warning", f"⚠️ 找不到帳號：{target_u}")
+                        except Exception as e:
+                            st.session_state.acc_alert = ("error", f"❌ 更新失敗：{e}")
+                        st.rerun()
+
+                if st.button(f"🗑️ 刪除帳號「{target_u}」"):
+                    try:
+                        deleted = delete_user_account(
+                            target_u,
+                            operator_user=user_now,
+                            operator_role=role,
+                        )
+                        st.session_state.acc_alert = (
+                            ("success", f"🗑️ 已成功刪除帳號：{target_u}")
+                            if deleted
+                            else ("warning", f"⚠️ 找不到帳號：{target_u}")
+                        )
+                    except Exception as e:
+                        st.session_state.acc_alert = ("error", f"❌ 刪除失敗：{e}")
+                    st.rerun()
 
     elif active_page == "💬 意見回饋":
         try:
