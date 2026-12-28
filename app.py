@@ -32,6 +32,8 @@ TEACHER_SWAP_LOG_SHEET = "調代課紀錄"
 FEEDBACK_SHEET_NAME = "意見回饋"
 NOTIFY_SHEET_NAME = "調課通知"
 LOGIN_LOG_SHEET_NAME = "登入紀錄"
+PERM_SHEET_NAME = "權限設定"
+PERM_HEADERS = ["角色", "設定類型", "項目", "啟用", "更新時間"]
 
 LOG_HEADERS = [
     "時間", "動作", "教師姓名", "假別", "節數",
@@ -105,16 +107,120 @@ def normalize_role(raw_role: str) -> str:
     return legacy_map.get(r, "一般")
 
 
+ALL_ADMIN_FEATURES = [
+    "📤 課表上傳與分析",
+    "🔐 登入紀錄",
+    "📥 下載紀錄查詢",
+    "✏️ 變更課程／授課老師",
+    "📝 課表異動紀錄",
+    "⚙️ 系統功能開關",
+    "👥 帳號管理",
+    "💬 意見回饋",
+]
+PERM_CONFIG_TAB_NAME = "🛡️ 權限開關設定"
+DOWNSTREAM_ROLES = ["高權限", "教學組", "網管", "一般"]
+MAIN_HOME_PAGE = "🏠 主查詢畫面"
+
+DEFAULT_MANAGEABLE_ROLES = {
+    "最高權限": ["一般", "網管", "教學組", "高權限", "最高權限"],
+    "高權限": ["一般", "網管", "教學組"],
+    "教學組": [],
+    "網管": ["一般"],
+    "一般": [],
+}
+
+
+@st.cache_data(ttl=15)
+def load_role_permissions() -> dict:
+    """讀取『權限設定』工作表；若尚無工作表則回傳預設權限"""
+    tab_perms = {r: list(ROLE_ADMIN_TABS.get(r, [])) for r in ROLE_HIERARCHY}
+    manage_perms = {r: list(DEFAULT_MANAGEABLE_ROLES.get(r, [])) for r in ROLE_HIERARCHY}
+    try:
+        ws = get_gsheet_workbook().worksheet(PERM_SHEET_NAME)
+        records = ws.get_all_records()
+        parsed_tabs = {r: [] for r in DOWNSTREAM_ROLES}
+        parsed_mgr = {r: [] for r in DOWNSTREAM_ROLES}
+        seen_tab_role = set()
+        seen_mgr_role = set()
+
+        for row in records:
+            r_name = normalize_role(row.get("角色", ""))
+            if r_name not in DOWNSTREAM_ROLES:
+                continue
+            cfg_type = str(row.get("設定類型", "")).strip()
+            item = str(row.get("項目", "")).strip()
+            enabled = str(row.get("啟用", "")).strip().upper() == "ON"
+
+            if cfg_type == "後台功能":
+                seen_tab_role.add(r_name)
+                if enabled and item in ALL_ADMIN_FEATURES and item not in parsed_tabs[r_name]:
+                    parsed_tabs[r_name].append(item)
+            elif cfg_type == "可管理階層":
+                seen_mgr_role.add(r_name)
+                item_norm = normalize_role(item)
+                if (
+                    enabled
+                    and item_norm in ROLE_LEVELS
+                    and ROLE_LEVELS[item_norm] < ROLE_LEVELS[r_name]
+                    and item_norm not in parsed_mgr[r_name]
+                ):
+                    parsed_mgr[r_name].append(item_norm)
+
+        for r_name in DOWNSTREAM_ROLES:
+            if r_name in seen_tab_role:
+                tab_perms[r_name] = [f for f in ALL_ADMIN_FEATURES if f in parsed_tabs[r_name]]
+            if r_name in seen_mgr_role:
+                manage_perms[r_name] = [
+                    x for x in ["一般", "網管", "教學組", "高權限"]
+                    if x in parsed_mgr[r_name] and ROLE_LEVELS[x] < ROLE_LEVELS[r_name]
+                ]
+    except Exception:
+        pass
+
+    # 最高權限永遠保留全部功能與全部階層，避免誤鎖自己
+    tab_perms["最高權限"] = list(ALL_ADMIN_FEATURES)
+    manage_perms["最高權限"] = list(DEFAULT_MANAGEABLE_ROLES["最高權限"])
+    return {"tabs": tab_perms, "manage_roles": manage_perms}
+
+
+def save_role_permissions(
+    tab_matrix: dict,
+    manage_matrix: dict,
+    operator_user: str = None,
+    operator_role: str = None,
+):
+    """儲存向下權限開關矩陣（後端強制僅限『最高權限』）"""
+    op_u = _clean_text(
+        operator_user if operator_user is not None else st.session_state.get("auth_user", "")
+    )
+    op_r = normalize_role(
+        operator_role if operator_role is not None else st.session_state.get("auth_role", "一般")
+    )
+    if not op_u or op_r != "最高權限":
+        raise PermissionError("僅「最高權限」可變更各階層的權限開關")
+
+    now_str = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M:%S")
+    rows = [PERM_HEADERS]
+    for r_name in DOWNSTREAM_ROLES:
+        enabled_tabs = tab_matrix.get(r_name, [])
+        for feat in ALL_ADMIN_FEATURES:
+            rows.append([r_name, "後台功能", feat, "ON" if feat in enabled_tabs else "OFF", now_str])
+
+        enabled_mgr = manage_matrix.get(r_name, [])
+        for sub_r in ["一般", "網管", "教學組", "高權限"]:
+            if ROLE_LEVELS[sub_r] < ROLE_LEVELS[r_name]:
+                rows.append([r_name, "可管理階層", sub_r, "ON" if sub_r in enabled_mgr else "OFF", now_str])
+
+    ws = get_or_create_worksheet(get_gsheet_workbook(), PERM_SHEET_NAME, PERM_HEADERS)
+    ws.clear()
+    ws.append_rows(rows, value_input_option="RAW")
+    load_role_permissions.clear()
+
+
 def get_manageable_roles(operator_role: str) -> list:
-    """依操作者階層回傳允許新增或指派的角色清單"""
+    """依『權限設定』動態回傳允許新增／指派／管理的階層清單"""
     norm = normalize_role(operator_role)
-    if norm == "最高權限":
-        return ["一般", "網管", "教學組", "高權限", "最高權限"]
-    if norm == "高權限":
-        return ["一般", "網管", "教學組"]
-    if norm == "網管":
-        return ["一般"]
-    return []
+    return list(load_role_permissions()["manage_roles"].get(norm, []))
 
 
 def is_sha256_hash(val: str) -> bool:
@@ -402,6 +508,7 @@ def clear_auth_session():
     for k in (
         "auth_user", "auth_name", "auth_role",
         "swap_teacher_a", "q_teacher", "last_activity_ts",
+        "active_admin_page", "perm_alert",
     ):
         st.session_state.pop(k, None)
 
@@ -912,6 +1019,8 @@ def _verify_account_admin_permission(operator_user: str = None, operator_role: s
     op_r = normalize_role(
         operator_role if operator_role is not None else st.session_state.get("auth_role", "一般")
     )
+    if op_r != "最高權限" and "👥 帳號管理" not in load_role_permissions()["tabs"].get(op_r, []):
+        raise PermissionError(f"權限不足：「{op_r}」目前未開放「帳號管理」功能")
     allowed = get_manageable_roles(op_r)
     if not allowed:
         raise PermissionError(f"權限不足：「{op_r}」無法新增或管理帳號")
@@ -1070,8 +1179,11 @@ def update_account_role(
         row = all_rows[i]
         if len(row) > acc_idx and _clean_text(row[acc_idx]).lower() == target_u.lower():
             cur_role = normalize_role(row[role_idx]) if len(row) > role_idx else "一般"
-            if op_r != "最高權限" and ROLE_LEVELS.get(cur_role, 1) >= ROLE_LEVELS.get(op_r, 1):
-                raise PermissionError(f"權限不足：不可調整同階或高於自己的帳號（「{cur_role}」）")
+            if op_r != "最高權限" and (
+                ROLE_LEVELS.get(cur_role, 1) >= ROLE_LEVELS.get(op_r, 1)
+                or cur_role not in allowed
+            ):
+                raise PermissionError(f"權限不足：不可調整「{cur_role}」階層帳號")
             ws_acc.update_cell(i + 1, role_idx + 1, norm_new_role)
             load_hr_accounts.clear()
             return True
@@ -1084,7 +1196,7 @@ def delete_user_account(
     operator_role: str = None,
 ) -> bool:
     """刪除指定帳號（後端強制驗證權限）"""
-    op_u, op_r, _ = _verify_account_admin_permission(operator_user, operator_role)
+    op_u, op_r, allowed = _verify_account_admin_permission(operator_user, operator_role)
     target_u = _clean_text(user_code)
 
     if target_u.lower() == op_u.lower():
@@ -1110,8 +1222,11 @@ def delete_user_account(
         row = all_rows[i]
         if len(row) > acc_idx and _clean_text(row[acc_idx]).lower() == target_u.lower():
             cur_role = normalize_role(row[role_idx]) if len(row) > role_idx else "一般"
-            if op_r != "最高權限" and ROLE_LEVELS.get(cur_role, 1) >= ROLE_LEVELS.get(op_r, 1):
-                raise PermissionError(f"權限不足：不可刪除同階或高於自己的帳號（「{cur_role}」）")
+            if op_r != "最高權限" and (
+                ROLE_LEVELS.get(cur_role, 1) >= ROLE_LEVELS.get(op_r, 1)
+                or cur_role not in allowed
+            ):
+                raise PermissionError(f"權限不足：不可刪除「{cur_role}」階層帳號")
             ws_acc.delete_rows(i + 1)
             load_hr_accounts.clear()
             return True
@@ -1297,6 +1412,8 @@ for k, v in {
     "last_teacher_a": "請選擇",
     "login_guard": {},
     "idle_logout_msg": None,
+    "perm_alert": None,
+    "active_admin_page": MAIN_HOME_PAGE,
 }.items():
     if k not in st.session_state:
         st.session_state[k] = v
@@ -1409,6 +1526,27 @@ with st.sidebar:
             if st.button("登出", use_container_width=True):
                 clear_auth_session()
                 st.rerun()
+
+        _cur_role = normalize_role(st.session_state.get("auth_role", "一般"))
+        _perm_cfg_sb = load_role_permissions()
+        _allowed_adm_sb = list(_perm_cfg_sb["tabs"].get(_cur_role, []))
+        if _cur_role == "最高權限":
+            _allowed_adm_sb.append(PERM_CONFIG_TAB_NAME)
+
+        if _allowed_adm_sb:
+            st.divider()
+            st.markdown("### 🛠️ 管理後台")
+            _nav_options = [MAIN_HOME_PAGE] + _allowed_adm_sb
+            if st.session_state.get("active_admin_page") not in _nav_options:
+                st.session_state["active_admin_page"] = MAIN_HOME_PAGE
+            st.radio(
+                "切換管理功能",
+                options=_nav_options,
+                key="active_admin_page",
+                label_visibility="collapsed",
+            )
+        else:
+            st.session_state["active_admin_page"] = MAIN_HOME_PAGE
 
 FONT_CSS_MAP = {
     "系統預設黑體": "sans-serif",
@@ -2528,7 +2666,7 @@ if not st.session_state.get("auth_user"):
             """
             <div class="center-auth-header">
                 <h2>🔐 課表查詢與調代課系統登入</h2>
-                <p>請輸入帳號與密碼登入系統；如需新增帳號，請由具權限的管理員（最高權限／高權限／網管）於後台建立</p>
+                <p>請輸入帳號與密碼登入系統；如需新增帳號，請由具「帳號管理」權限的管理員於後台建立</p>
             </div>
             """,
             unsafe_allow_html=True,
@@ -3264,483 +3402,492 @@ if st.session_state.get("login_greeting"):
         unsafe_allow_html=True,
     )
 
-# ---------- 三大功能頁籤 ----------
-tab_swap, tab_teacher, tab_class = st.tabs([
-    "🔄 調代課查詢及出單",
-    "👨‍🏫 各科教師課表查詢",
-    "🏫 各班級課表查詢",
-])
+# ---------- 讀取目前登入者動態權限與左側欄頁面選擇 ----------
+role = normalize_role(st.session_state.get("auth_role", "一般"))
+st.session_state.auth_role = role
+role_level = ROLE_LEVELS.get(role, 1)
+user_now = st.session_state.get("auth_user", "")
+perm_cfg = load_role_permissions()
+allowed_admin_tabs = list(perm_cfg["tabs"].get(role, []))
+if role == "最高權限":
+    allowed_admin_tabs.append(PERM_CONFIG_TAB_NAME)
 
-# ==================== 分頁 1：調代課查詢及出單 ====================
-with tab_swap:
-    if not sys_flags["enable_swap"]:
-        st.warning("🚧 「調代課查詢及出單」功能目前由管理員暫時關閉中。")
-    else:
-        if st.session_state.swap_alert:
-            level, msg = st.session_state.swap_alert
-            if level == "error":
-                st.error(msg)
-            elif level == "warning":
-                st.warning(msg)
-            else:
-                st.success(msg)
-            st.session_state.swap_alert = None
+active_page = st.session_state.get("active_admin_page", MAIN_HOME_PAGE)
+if active_page not in [MAIN_HOME_PAGE] + allowed_admin_tabs:
+    active_page = MAIN_HOME_PAGE
+    st.session_state["active_admin_page"] = active_page
 
-        c_top1, c_top2, c_top3, c_top4 = st.columns([1.2, 1.3, 1.2, 1.3])
-        with c_top1:
-            dept_a = st.selectbox("科別篩選", dept_list, index=0, key="swap_dept_a")
-        teachers_a = get_teachers_by_dept(df_total, dept_a)
-        with c_top2:
-            if "swap_teacher_a" in st.session_state and st.session_state["swap_teacher_a"] not in teachers_a:
-                st.session_state["swap_teacher_a"] = "請選擇"
-            teacher_a = st.selectbox("請假教師（原教師）", teachers_a, key="swap_teacher_a")
-        with c_top3:
-            orig_date = st.date_input("原課程所在週日期", value=now_tw.date(), key="swap_orig_date")
-        with c_top4:
-            tgt_week_date = st.date_input("目標調課預設週", value=now_tw.date(), key="swap_tgt_week_date")
+# ---------- 三大功能頁籤（主查詢畫面） ----------
+if active_page == MAIN_HOME_PAGE:
+    tab_swap, tab_teacher, tab_class = st.tabs([
+        "🔄 調代課查詢及出單",
+        "👨‍🏫 各科教師課表查詢",
+        "🏫 各班級課表查詢",
+    ])
 
-        if teacher_a != st.session_state.last_teacher_a:
-            st.session_state.last_teacher_a = teacher_a
-            st.session_state.selected_orig_lbl = "請選擇"
-
-        if teacher_a == "請選擇":
-            st.info("👆 請先在上方選擇「請假教師（原教師）」。")
+    # ==================== 分頁 1：調代課查詢及出單 ====================
+    with tab_swap:
+        if not sys_flags["enable_swap"]:
+            st.warning("🚧 「調代課查詢及出單」功能目前由管理員暫時關閉中。")
         else:
-            render_teacher_summary(df_total, teacher_a)
-
-            df_a_all = df_total[df_total["教師姓名"] == teacher_a].copy()
-            df_a_all["_day_ord"] = df_a_all["星期"].map(DAY_TO_NUM).fillna(99)
-            df_a_all["_period_ord"] = df_a_all["節次"].map(PERIOD_TO_NUM).fillna(99)
-            df_a_all = df_a_all.sort_values(by=["_day_ord", "_period_ord"])
-
-            lesson_options = ["請選擇"]
-            lesson_map = {}
-            for _, row in df_a_all.iterrows():
-                lbl = f"星期{row['星期']} {row['節次']}｜{row['班級名稱']} {row['科目']}"
-                if lbl not in lesson_map:
-                    lesson_options.append(lbl)
-                    lesson_map[lbl] = row
-
-            if len(lesson_options) == 1:
-                st.info(f"目前查無「{teacher_a}」的排課資料。")
-            else:
-                if st.session_state.selected_orig_lbl not in lesson_options:
-                    st.session_state.selected_orig_lbl = "請選擇"
-
-                sel_idx = lesson_options.index(st.session_state.selected_orig_lbl)
-                picked_lbl = st.selectbox(
-                    "步驟 1：選擇要請假／調出的原課程（可從下拉選單選，或直接點下方課表按鈕）：",
-                    lesson_options,
-                    index=sel_idx,
-                )
-                if picked_lbl != "請選擇" and picked_lbl != st.session_state.selected_orig_lbl:
-                    st.session_state.selected_orig_lbl = "請選擇"
-                    show_swap_dialog(df_total, teacher_a, lesson_map[picked_lbl], orig_date, tgt_week_date)
-
-                st.markdown(f"#### 🗓️ **{teacher_a}** 老師 個人週課表（點選按鈕會跳出調課／代課視窗）")
-                st.caption("🟣 紫色：已加入清單　⛔ 灰色：週三下午 6、7 節禁調　⏰ 早於當下時間（點擊會跳出警告）")
-
-                view_mode = st.radio(
-                    "課表檢視模式",
-                    ["💻 電腦橫式（週一～週五）", "📱 手機直式（週一 1～8 節依序排列）"],
-                    horizontal=True,
-                    key="swap_view_mode",
-                )
-
-                if "手機直式" in view_mode:
-                    for d in DAYS:
-                        d_date = calc_date_in_week(orig_date, d)
-                        st.markdown(f"##### 📅 星期{d}（{d_date.month}/{d_date.day}）")
-                        for p in PERIODS:
-                            if p == "第五節":
-                                render_noon_line()
-                            cell_df = df_a_all[(df_a_all["星期"] == d) & (df_a_all["節次"] == p)]
-                            if len(cell_df) == 0:
-                                st.markdown(
-                                    f"<div class='tt-card tt-empty' style='min-height:56px;'>"
-                                    f"<div class='tt-meta'><b>{p}</b>｜無排課</div></div>",
-                                    unsafe_allow_html=True,
-                                )
-                            else:
-                                rw = cell_df.iloc[0]
-                                already_added = is_orig_in_cart(d_date, d, p)
-                                wed_ban = is_wed_afternoon_banned(d, p)
-                                orig_past = is_lesson_in_past(d_date, p)
-                                past_tag = " ｜ ⏰ 已過期" if orig_past else ""
-                                if already_added:
-                                    st.markdown(
-                                        f"<div class='tt-card tt-done' style='min-height:66px;'>"
-                                        f"<div class='tt-subj'>{p}｜{rw['科目']}</div>"
-                                        f"<div class='tt-meta'>{rw['班級名稱']}｜{rw['教室/備註']}｜✔ 已加入清單</div></div>",
-                                        unsafe_allow_html=True,
-                                    )
-                                elif wed_ban:
-                                    st.markdown(
-                                        f"<div class='tt-card tt-banned' style='min-height:66px;'>"
-                                        f"<div class='tt-subj'>{p}｜{rw['科目']}</div>"
-                                        f"<div class='tt-meta'>{rw['班級名稱']}｜{rw['教室/備註']}｜⛔ 週三下午禁調{past_tag}</div></div>",
-                                        unsafe_allow_html=True,
-                                    )
-                                    if st.button(f"強行選 {p} 請假", key=f"m_pick_orig_ban_{teacher_a}_{d}_{p}_{rw['班級名稱']}", use_container_width=True):
-                                        show_swap_dialog(df_total, teacher_a, rw, orig_date, tgt_week_date)
-                                else:
-                                    st.markdown(
-                                        f"<div class='tt-card tt-normal' style='min-height:66px;'>"
-                                        f"<div class='tt-subj'>{p}｜{rw['科目']}</div>"
-                                        f"<div class='tt-meta'>{rw['班級名稱']}｜{rw['教室/備註']}{past_tag}</div></div>",
-                                        unsafe_allow_html=True,
-                                    )
-                                    if st.button(f"選 {p} 請假", key=f"m_pick_orig_{teacher_a}_{d}_{p}_{rw['班級名稱']}", use_container_width=True):
-                                        show_swap_dialog(df_total, teacher_a, rw, orig_date, tgt_week_date)
+            if st.session_state.swap_alert:
+                level, msg = st.session_state.swap_alert
+                if level == "error":
+                    st.error(msg)
+                elif level == "warning":
+                    st.warning(msg)
                 else:
-                    hdr_orig = st.columns([0.85] + [2] * 5)
-                    hdr_orig[0].markdown("**節次**")
-                    for di, d in enumerate(DAYS):
-                        d_date = calc_date_in_week(orig_date, d)
-                        hdr_orig[di + 1].markdown(
-                            f"<div style='text-align:center;font-weight:700;'>星期{d}<br><span style='font-weight:400;opacity:0.85;'>({d_date.month}/{d_date.day})</span></div>",
-                            unsafe_allow_html=True,
-                        )
+                    st.success(msg)
+                st.session_state.swap_alert = None
 
-                    for p in PERIODS:
-                        if p == "第五節":
-                            render_noon_line()
-                        row_orig = st.columns([0.85] + [2] * 5)
-                        row_orig[0].markdown(
-                            f"<div style='padding-top:28px;font-weight:700;text-align:center;'>{p}</div>",
-                            unsafe_allow_html=True,
-                        )
-                        for di, d in enumerate(DAYS):
+            c_top1, c_top2, c_top3, c_top4 = st.columns([1.2, 1.3, 1.2, 1.3])
+            with c_top1:
+                dept_a = st.selectbox("科別篩選", dept_list, index=0, key="swap_dept_a")
+            teachers_a = get_teachers_by_dept(df_total, dept_a)
+            with c_top2:
+                if "swap_teacher_a" in st.session_state and st.session_state["swap_teacher_a"] not in teachers_a:
+                    st.session_state["swap_teacher_a"] = "請選擇"
+                teacher_a = st.selectbox("請假教師（原教師）", teachers_a, key="swap_teacher_a")
+            with c_top3:
+                orig_date = st.date_input("原課程所在週日期", value=now_tw.date(), key="swap_orig_date")
+            with c_top4:
+                tgt_week_date = st.date_input("目標調課預設週", value=now_tw.date(), key="swap_tgt_week_date")
+
+            if teacher_a != st.session_state.last_teacher_a:
+                st.session_state.last_teacher_a = teacher_a
+                st.session_state.selected_orig_lbl = "請選擇"
+
+            if teacher_a == "請選擇":
+                st.info("👆 請先在上方選擇「請假教師（原教師）」。")
+            else:
+                render_teacher_summary(df_total, teacher_a)
+
+                df_a_all = df_total[df_total["教師姓名"] == teacher_a].copy()
+                df_a_all["_day_ord"] = df_a_all["星期"].map(DAY_TO_NUM).fillna(99)
+                df_a_all["_period_ord"] = df_a_all["節次"].map(PERIOD_TO_NUM).fillna(99)
+                df_a_all = df_a_all.sort_values(by=["_day_ord", "_period_ord"])
+
+                lesson_options = ["請選擇"]
+                lesson_map = {}
+                for _, row in df_a_all.iterrows():
+                    lbl = f"星期{row['星期']} {row['節次']}｜{row['班級名稱']} {row['科目']}"
+                    if lbl not in lesson_map:
+                        lesson_options.append(lbl)
+                        lesson_map[lbl] = row
+
+                if len(lesson_options) == 1:
+                    st.info(f"目前查無「{teacher_a}」的排課資料。")
+                else:
+                    if st.session_state.selected_orig_lbl not in lesson_options:
+                        st.session_state.selected_orig_lbl = "請選擇"
+
+                    sel_idx = lesson_options.index(st.session_state.selected_orig_lbl)
+                    picked_lbl = st.selectbox(
+                        "步驟 1：選擇要請假／調出的原課程（可從下拉選單選，或直接點下方課表按鈕）：",
+                        lesson_options,
+                        index=sel_idx,
+                    )
+                    if picked_lbl != "請選擇" and picked_lbl != st.session_state.selected_orig_lbl:
+                        st.session_state.selected_orig_lbl = "請選擇"
+                        show_swap_dialog(df_total, teacher_a, lesson_map[picked_lbl], orig_date, tgt_week_date)
+
+                    st.markdown(f"#### 🗓️ **{teacher_a}** 老師 個人週課表（點選按鈕會跳出調課／代課視窗）")
+                    st.caption("🟣 紫色：已加入清單　⛔ 灰色：週三下午 6、7 節禁調　⏰ 早於當下時間（點擊會跳出警告）")
+
+                    view_mode = st.radio(
+                        "課表檢視模式",
+                        ["💻 電腦橫式（週一～週五）", "📱 手機直式（週一 1～8 節依序排列）"],
+                        horizontal=True,
+                        key="swap_view_mode",
+                    )
+
+                    if "手機直式" in view_mode:
+                        for d in DAYS:
                             d_date = calc_date_in_week(orig_date, d)
-                            cell_df = df_a_all[(df_a_all["星期"] == d) & (df_a_all["節次"] == p)]
-                            with row_orig[di + 1]:
+                            st.markdown(f"##### 📅 星期{d}（{d_date.month}/{d_date.day}）")
+                            for p in PERIODS:
+                                if p == "第五節":
+                                    render_noon_line()
+                                cell_df = df_a_all[(df_a_all["星期"] == d) & (df_a_all["節次"] == p)]
                                 if len(cell_df) == 0:
-                                    st.markdown("<div class='tt-card tt-empty'><div class='tt-meta'>無排課</div></div>", unsafe_allow_html=True)
+                                    st.markdown(
+                                        f"<div class='tt-card tt-empty' style='min-height:56px;'>"
+                                        f"<div class='tt-meta'><b>{p}</b>｜無排課</div></div>",
+                                        unsafe_allow_html=True,
+                                    )
                                 else:
                                     rw = cell_df.iloc[0]
                                     already_added = is_orig_in_cart(d_date, d, p)
                                     wed_ban = is_wed_afternoon_banned(d, p)
                                     orig_past = is_lesson_in_past(d_date, p)
-                                    past_tag = "<div class='tt-badge' style='color:#cf222e;'>⏰ 已過期</div>" if orig_past else ""
-
+                                    past_tag = " ｜ ⏰ 已過期" if orig_past else ""
                                     if already_added:
                                         st.markdown(
-                                            f"<div class='tt-card tt-done'><div class='tt-subj'>{rw['科目']}</div>"
-                                            f"<div class='tt-meta'>{rw['班級名稱']}｜{rw['教室/備註']}</div>"
-                                            f"<div class='tt-badge'>✔ 已加入清單</div></div>",
+                                            f"<div class='tt-card tt-done' style='min-height:66px;'>"
+                                            f"<div class='tt-subj'>{p}｜{rw['科目']}</div>"
+                                            f"<div class='tt-meta'>{rw['班級名稱']}｜{rw['教室/備註']}｜✔ 已加入清單</div></div>",
                                             unsafe_allow_html=True,
                                         )
                                     elif wed_ban:
                                         st.markdown(
-                                            f"<div class='tt-card tt-banned'><div class='tt-subj'>{rw['科目']}</div>"
-                                            f"<div class='tt-meta'>{rw['班級名稱']}｜{rw['教室/備註']}</div>"
-                                            f"<div class='tt-badge'>⛔ 週三下午禁調</div>{past_tag}</div>",
+                                            f"<div class='tt-card tt-banned' style='min-height:66px;'>"
+                                            f"<div class='tt-subj'>{p}｜{rw['科目']}</div>"
+                                            f"<div class='tt-meta'>{rw['班級名稱']}｜{rw['教室/備註']}｜⛔ 週三下午禁調{past_tag}</div></div>",
                                             unsafe_allow_html=True,
                                         )
-                                        if st.button("強行選這節請假", key=f"pick_orig_ban_{teacher_a}_{d}_{p}_{rw['班級名稱']}", use_container_width=True):
+                                        if st.button(f"強行選 {p} 請假", key=f"m_pick_orig_ban_{teacher_a}_{d}_{p}_{rw['班級名稱']}", use_container_width=True):
                                             show_swap_dialog(df_total, teacher_a, rw, orig_date, tgt_week_date)
                                     else:
                                         st.markdown(
-                                            f"<div class='tt-card tt-normal'><div class='tt-subj'>{rw['科目']}</div>"
-                                            f"<div class='tt-meta'>{rw['班級名稱']}｜{rw['教室/備註']}</div>{past_tag}</div>",
+                                            f"<div class='tt-card tt-normal' style='min-height:66px;'>"
+                                            f"<div class='tt-subj'>{p}｜{rw['科目']}</div>"
+                                            f"<div class='tt-meta'>{rw['班級名稱']}｜{rw['教室/備註']}{past_tag}</div></div>",
                                             unsafe_allow_html=True,
                                         )
-                                        if st.button("選這節請假", key=f"pick_orig_{teacher_a}_{d}_{p}_{rw['班級名稱']}", use_container_width=True):
+                                        if st.button(f"選 {p} 請假", key=f"m_pick_orig_{teacher_a}_{d}_{p}_{rw['班級名稱']}", use_container_width=True):
                                             show_swap_dialog(df_total, teacher_a, rw, orig_date, tgt_week_date)
+                    else:
+                        hdr_orig = st.columns([0.85] + [2] * 5)
+                        hdr_orig[0].markdown("**節次**")
+                        for di, d in enumerate(DAYS):
+                            d_date = calc_date_in_week(orig_date, d)
+                            hdr_orig[di + 1].markdown(
+                                f"<div style='text-align:center;font-weight:700;'>星期{d}<br><span style='font-weight:400;opacity:0.85;'>({d_date.month}/{d_date.day})</span></div>",
+                                unsafe_allow_html=True,
+                            )
 
-        # ---------- 待印清單 ----------
-        st.divider()
-        st.subheader(f"📋 調代課單待印清單（目前共 {len(st.session_state.swap_cart)} 筆）")
-        st.caption("📌 系統會自動依「原課程日期與節次」由小到大排序。")
+                        for p in PERIODS:
+                            if p == "第五節":
+                                render_noon_line()
+                            row_orig = st.columns([0.85] + [2] * 5)
+                            row_orig[0].markdown(
+                                f"<div style='padding-top:28px;font-weight:700;text-align:center;'>{p}</div>",
+                                unsafe_allow_html=True,
+                            )
+                            for di, d in enumerate(DAYS):
+                                d_date = calc_date_in_week(orig_date, d)
+                                cell_df = df_a_all[(df_a_all["星期"] == d) & (df_a_all["節次"] == p)]
+                                with row_orig[di + 1]:
+                                    if len(cell_df) == 0:
+                                        st.markdown("<div class='tt-card tt-empty'><div class='tt-meta'>無排課</div></div>", unsafe_allow_html=True)
+                                    else:
+                                        rw = cell_df.iloc[0]
+                                        already_added = is_orig_in_cart(d_date, d, p)
+                                        wed_ban = is_wed_afternoon_banned(d, p)
+                                        orig_past = is_lesson_in_past(d_date, p)
+                                        past_tag = "<div class='tt-badge' style='color:#cf222e;'>⏰ 已過期</div>" if orig_past else ""
 
-        if st.session_state.swap_cart:
-            auto_start = min(it["orig_date"] for it in st.session_state.swap_cart)
-            auto_end = max(it["orig_date"] for it in st.session_state.swap_cart)
-        else:
-            auto_start = orig_date
-            auto_end = orig_date
+                                        if already_added:
+                                            st.markdown(
+                                                f"<div class='tt-card tt-done'><div class='tt-subj'>{rw['科目']}</div>"
+                                                f"<div class='tt-meta'>{rw['班級名稱']}｜{rw['教室/備註']}</div>"
+                                                f"<div class='tt-badge'>✔ 已加入清單</div></div>",
+                                                unsafe_allow_html=True,
+                                            )
+                                        elif wed_ban:
+                                            st.markdown(
+                                                f"<div class='tt-card tt-banned'><div class='tt-subj'>{rw['科目']}</div>"
+                                                f"<div class='tt-meta'>{rw['班級名稱']}｜{rw['教室/備註']}</div>"
+                                                f"<div class='tt-badge'>⛔ 週三下午禁調</div>{past_tag}</div>",
+                                                unsafe_allow_html=True,
+                                            )
+                                            if st.button("強行選這節請假", key=f"pick_orig_ban_{teacher_a}_{d}_{p}_{rw['班級名稱']}", use_container_width=True):
+                                                show_swap_dialog(df_total, teacher_a, rw, orig_date, tgt_week_date)
+                                        else:
+                                            st.markdown(
+                                                f"<div class='tt-card tt-normal'><div class='tt-subj'>{rw['科目']}</div>"
+                                                f"<div class='tt-meta'>{rw['班級名稱']}｜{rw['教室/備註']}</div>{past_tag}</div>",
+                                                unsafe_allow_html=True,
+                                            )
+                                            if st.button("選這節請假", key=f"pick_orig_{teacher_a}_{d}_{p}_{rw['班級名稱']}", use_container_width=True):
+                                                show_swap_dialog(df_total, teacher_a, rw, orig_date, tgt_week_date)
 
-        fc1, fc2, fc3, fc4 = st.columns([1.2, 1.5, 1, 1])
-        with fc1:
-            default_name = "" if teacher_a == "請選擇" else teacher_a
-            form_teacher = st.text_input("請假教師姓名", value=default_name)
-        with fc2:
-            leave_type = st.radio("假別", ["事假", "病假", "公假", "其他"], horizontal=True)
-        with fc3:
-            leave_start = st.date_input("請假起日（已自動對應）", value=auto_start)
-        with fc4:
-            safe_end_val = auto_end if auto_end >= leave_start else leave_start
-            leave_end = st.date_input(
-                "請假迄日（已自動對應）",
-                value=safe_end_val,
-                min_value=leave_start,
-            )
+            # ---------- 待印清單 ----------
+            st.divider()
+            st.subheader(f"📋 調代課單待印清單（目前共 {len(st.session_state.swap_cart)} 筆）")
+            st.caption("📌 系統會自動依「原課程日期與節次」由小到大排序。")
 
-        auth_n_now = st.session_state.get("auth_name", "").strip()
-        is_for_other = bool(
-            auth_n_now and form_teacher.strip() and form_teacher.strip() != auth_n_now
-        )
-        allow_output = True
-        if is_for_other:
-            st.warning(
-                f"⚠️ **代為產出提醒**：您目前登入的帳號是 **{auth_n_now}**，"
-                f"但調代課單上的請假教師是 **{form_teacher.strip()}**。"
-                "請確認是否為幫其他老師代為產出，以免姓名與科目不符！"
-            )
-            allow_output = st.checkbox(
-                f"我已確認是幫「{form_teacher.strip()}」老師代為產出此調代課單",
-                key="confirm_for_other_teacher",
-            )
-
-        if st.session_state.swap_cart:
-            st.session_state.swap_cart = sort_swap_items(st.session_state.swap_cart)
-            for idx, item in enumerate(st.session_state.swap_cart):
-                rc1, rc2 = st.columns([5.2, 0.8])
-                is_force = item.get("force_swap", False)
-                tag_text = "強行／未勾選" if is_force else item["swap_type"]
-                tag_cls = "cart-tag-force" if is_force else "cart-tag-normal"
-                tgt_t_str = f"（{item.get('tgt_teacher')}）" if item.get("tgt_teacher") else ""
-                with rc1:
-                    st.markdown(
-                        f"<div class='cart-card'>"
-                        f"<b>{idx + 1}.</b> <span class='{tag_cls}'>{tag_text}</span>"
-                        f"<b>原：</b>{item['orig_date'].month}/{item['orig_date'].day} ({item['orig_day']}) "
-                        f"{item['orig_period']} {item['orig_class']} {item['orig_subject']} "
-                        f"<b>　➔　調/代：</b>{item['tgt_date'].month}/{item['tgt_date'].day} ({item['tgt_day']}) "
-                        f"{item['tgt_period']} {item['tgt_class']} {item['tgt_subject']}{tgt_t_str}"
-                        f"</div>",
-                        unsafe_allow_html=True,
-                    )
-                with rc2:
-                    st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
-                    if st.button("🗑️ 移除", key=f"del_{idx}", use_container_width=True):
-                        st.session_state.swap_cart.pop(idx)
-                        st.rerun()
-
-            if not allow_output:
-                st.info("👆 請先勾選上方確認方塊，再進行列印、下載或儲存。")
+            if st.session_state.swap_cart:
+                auto_start = min(it["orig_date"] for it in st.session_state.swap_cart)
+                auto_end = max(it["orig_date"] for it in st.session_state.swap_cart)
             else:
-                docx_buf = generate_swap_docx(
-                    form_teacher or "請假教師", leave_type, leave_start, leave_end,
-                    st.session_state.swap_cart, font_name=docx_font_choice,
-                )
-                docx_bytes = docx_buf.getvalue()
-                docx_filename = f"{form_teacher or '教師'}_教師調代課單_{now_tw.strftime('%Y%m%d')}.docx"
+                auto_start = orig_date
+                auto_end = orig_date
 
-                bc1, bc2, bc3, bc4 = st.columns([2, 2, 1.5, 0.8])
-                with bc1:
-                    print_html = build_printable_html(
+            fc1, fc2, fc3, fc4 = st.columns([1.2, 1.5, 1, 1])
+            with fc1:
+                default_name = "" if teacher_a == "請選擇" else teacher_a
+                form_teacher = st.text_input("請假教師姓名", value=default_name)
+            with fc2:
+                leave_type = st.radio("假別", ["事假", "病假", "公假", "其他"], horizontal=True)
+            with fc3:
+                leave_start = st.date_input("請假起日（已自動對應）", value=auto_start)
+            with fc4:
+                safe_end_val = auto_end if auto_end >= leave_start else leave_start
+                leave_end = st.date_input(
+                    "請假迄日（已自動對應）",
+                    value=safe_end_val,
+                    min_value=leave_start,
+                )
+
+            auth_n_now = st.session_state.get("auth_name", "").strip()
+            is_for_other = bool(
+                auth_n_now and form_teacher.strip() and form_teacher.strip() != auth_n_now
+            )
+            allow_output = True
+            if is_for_other:
+                st.warning(
+                    f"⚠️ **代為產出提醒**：您目前登入的帳號是 **{auth_n_now}**，"
+                    f"但調代課單上的請假教師是 **{form_teacher.strip()}**。"
+                    "請確認是否為幫其他老師代為產出，以免姓名與科目不符！"
+                )
+                allow_output = st.checkbox(
+                    f"我已確認是幫「{form_teacher.strip()}」老師代為產出此調代課單",
+                    key="confirm_for_other_teacher",
+                )
+
+            if st.session_state.swap_cart:
+                st.session_state.swap_cart = sort_swap_items(st.session_state.swap_cart)
+                for idx, item in enumerate(st.session_state.swap_cart):
+                    rc1, rc2 = st.columns([5.2, 0.8])
+                    is_force = item.get("force_swap", False)
+                    tag_text = "強行／未勾選" if is_force else item["swap_type"]
+                    tag_cls = "cart-tag-force" if is_force else "cart-tag-normal"
+                    tgt_t_str = f"（{item.get('tgt_teacher')}）" if item.get("tgt_teacher") else ""
+                    with rc1:
+                        st.markdown(
+                            f"<div class='cart-card'>"
+                            f"<b>{idx + 1}.</b> <span class='{tag_cls}'>{tag_text}</span>"
+                            f"<b>原：</b>{item['orig_date'].month}/{item['orig_date'].day} ({item['orig_day']}) "
+                            f"{item['orig_period']} {item['orig_class']} {item['orig_subject']} "
+                            f"<b>　➔　調/代：</b>{item['tgt_date'].month}/{item['tgt_date'].day} ({item['tgt_day']}) "
+                            f"{item['tgt_period']} {item['tgt_class']} {item['tgt_subject']}{tgt_t_str}"
+                            f"</div>",
+                            unsafe_allow_html=True,
+                        )
+                    with rc2:
+                        st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
+                        if st.button("🗑️ 移除", key=f"del_{idx}", use_container_width=True):
+                            st.session_state.swap_cart.pop(idx)
+                            st.rerun()
+
+                if not allow_output:
+                    st.info("👆 請先勾選上方確認方塊，再進行列印、下載或儲存。")
+                else:
+                    docx_buf = generate_swap_docx(
                         form_teacher or "請假教師", leave_type, leave_start, leave_end,
                         st.session_state.swap_cart, font_name=docx_font_choice,
                     )
-                    components.html(print_html, height=56)
-                with bc2:
-                    if st.button(
-                        f"📄 下載 Word 單（{len(st.session_state.swap_cart)} 節）",
-                        type="primary", use_container_width=True,
-                    ):
-                        show_download_confirm_dialog(
-                            docx_bytes, docx_filename, form_teacher or "請假教師",
-                            leave_type, leave_start, leave_end, st.session_state.swap_cart,
+                    docx_bytes = docx_buf.getvalue()
+                    docx_filename = f"{form_teacher or '教師'}_教師調代課單_{now_tw.strftime('%Y%m%d')}.docx"
+
+                    bc1, bc2, bc3, bc4 = st.columns([2, 2, 1.5, 0.8])
+                    with bc1:
+                        print_html = build_printable_html(
+                            form_teacher or "請假教師", leave_type, leave_start, leave_end,
+                            st.session_state.swap_cart, font_name=docx_font_choice,
                         )
-                with bc3:
-                    if st.button("💾 儲存並通知對方", use_container_width=True):
-                        try:
-                            save_teacher_swap_record(
-                                st.session_state.auth_user,
-                                form_teacher or st.session_state.get("auth_name", ""),
-                                leave_type, leave_start, leave_end,
-                                st.session_state.swap_cart, df_total,
+                        components.html(print_html, height=56)
+                    with bc2:
+                        if st.button(
+                            f"📄 下載 Word 單（{len(st.session_state.swap_cart)} 節）",
+                            type="primary", use_container_width=True,
+                        ):
+                            show_download_confirm_dialog(
+                                docx_bytes, docx_filename, form_teacher or "請假教師",
+                                leave_type, leave_start, leave_end, st.session_state.swap_cart,
                             )
-                            st.success("✅ 已儲存並通知被調課老師與教學組！")
-                        except Exception as e:
-                            st.error(f"儲存失敗：{e}")
-                with bc4:
-                    if st.button("🧹 清空", use_container_width=True):
-                        st.session_state.swap_cart = []
-                        st.rerun()
+                    with bc3:
+                        if st.button("💾 儲存並通知對方", use_container_width=True):
+                            try:
+                                save_teacher_swap_record(
+                                    st.session_state.auth_user,
+                                    form_teacher or st.session_state.get("auth_name", ""),
+                                    leave_type, leave_start, leave_end,
+                                    st.session_state.swap_cart, df_total,
+                                )
+                                st.success("✅ 已儲存並通知被調課老師與教學組！")
+                            except Exception as e:
+                                st.error(f"儲存失敗：{e}")
+                    with bc4:
+                        if st.button("🧹 清空", use_container_width=True):
+                            st.session_state.swap_cart = []
+                            st.rerun()
+            else:
+                st.info("請先選擇教師與課程，再點選上方課表按鈕加入調代課單清單。")
+
+    # ==================== 分頁 2：各科教師課表查詢 ====================
+    with tab_teacher:
+        if not sys_flags["enable_teacher_query"]:
+            st.warning("🚧 「各科教師課表查詢」功能目前由管理員暫時關閉中。")
         else:
-            st.info("請先選擇教師與課程，再點選上方課表按鈕加入調代課單清單。")
+            st.subheader("👨‍🏫 各科教師課表查詢")
+            tc1, tc2 = st.columns([1, 2])
+            with tc1:
+                q_dept = st.selectbox("篩選科別", dept_list, index=0, key="q_dept")
+            q_teachers = get_teachers_by_dept(df_total, q_dept)
+            with tc2:
+                if "q_teacher" in st.session_state and st.session_state["q_teacher"] not in q_teachers:
+                    st.session_state["q_teacher"] = "請選擇"
+                q_teacher = st.selectbox("選擇教師", q_teachers, key="q_teacher")
 
-# ==================== 分頁 2：各科教師課表查詢 ====================
-with tab_teacher:
-    if not sys_flags["enable_teacher_query"]:
-        st.warning("🚧 「各科教師課表查詢」功能目前由管理員暫時關閉中。")
-    else:
-        st.subheader("👨‍🏫 各科教師課表查詢")
-        tc1, tc2 = st.columns([1, 2])
-        with tc1:
-            q_dept = st.selectbox("篩選科別", dept_list, index=0, key="q_dept")
-        q_teachers = get_teachers_by_dept(df_total, q_dept)
-        with tc2:
-            if "q_teacher" in st.session_state and st.session_state["q_teacher"] not in q_teachers:
-                st.session_state["q_teacher"] = "請選擇"
-            q_teacher = st.selectbox("選擇教師", q_teachers, key="q_teacher")
+            if q_teacher == "請選擇":
+                st.info("👆 請先選擇教師。")
+            else:
+                render_teacher_summary(df_total, q_teacher)
 
-        if q_teacher == "請選擇":
-            st.info("👆 請先選擇教師。")
-        else:
-            render_teacher_summary(df_total, q_teacher)
-
-            try:
-                confirmed_n = [
-                    n for n in load_swap_notifications()
-                    if n.get("被通知教師姓名", "") == q_teacher
-                    and n.get("狀態", "") == "已確認"
-                ]
-                if confirmed_n:
-                    st.info(
-                        "📌 **已確認的調代課異動（單次調課，不影響固定週課表）：**\n\n"
-                        + "\n".join(
-                            f"- 與 **{n.get('申請教師', '')}** 老師（{n.get('類型', '')}）：原課程 `{n.get('原課程', '')}` ➔ 調入/對調 `{n.get('調入/對調課程', '')}`"
-                            for n in confirmed_n
+                try:
+                    confirmed_n = [
+                        n for n in load_swap_notifications()
+                        if n.get("被通知教師姓名", "") == q_teacher
+                        and n.get("狀態", "") == "已確認"
+                    ]
+                    if confirmed_n:
+                        st.info(
+                            "📌 **已確認的調代課異動（單次調課，不影響固定週課表）：**\n\n"
+                            + "\n".join(
+                                f"- 與 **{n.get('申請教師', '')}** 老師（{n.get('類型', '')}）：原課程 `{n.get('原課程', '')}` ➔ 調入/對調 `{n.get('調入/對調課程', '')}`"
+                                for n in confirmed_n
+                            )
                         )
-                    )
-            except Exception:
-                pass
+                except Exception:
+                    pass
 
-            df_qt = df_total[df_total["教師姓名"] == q_teacher]
-            st.markdown(f"#### {q_teacher} 老師 週課表")
+                df_qt = df_total[df_total["教師姓名"] == q_teacher]
+                st.markdown(f"#### {q_teacher} 老師 週課表")
+                st.caption("📱 手機或小螢幕可左右滑動檢視完整週課表。")
+                st.markdown(
+                    render_responsive_timetable_html(df_qt, mode="teacher"),
+                    unsafe_allow_html=True,
+                )
+
+    # ==================== 分頁 3：各班級課表查詢 ====================
+    with tab_class:
+        if not sys_flags["enable_class_query"]:
+            st.warning("🚧 「各班級課表查詢」功能目前由管理員暫時關閉中。")
+        else:
+            st.subheader("🏫 各班級課表查詢")
+            q_class = st.selectbox("選擇班級", class_list, index=0, key="q_class")
+            df_qc = df_total[df_total["班級名稱"] == q_class]
+            st.markdown(f"#### {q_class} 週課表")
             st.caption("📱 手機或小螢幕可左右滑動檢視完整週課表。")
             st.markdown(
-                render_responsive_timetable_html(df_qt, mode="teacher"),
+                render_responsive_timetable_html(df_qc, mode="class"),
                 unsafe_allow_html=True,
             )
 
-# ==================== 分頁 3：各班級課表查詢 ====================
-with tab_class:
-    if not sys_flags["enable_class_query"]:
-        st.warning("🚧 「各班級課表查詢」功能目前由管理員暫時關閉中。")
-    else:
-        st.subheader("🏫 各班級課表查詢")
-        q_class = st.selectbox("選擇班級", class_list, index=0, key="q_class")
-        df_qc = df_total[df_total["班級名稱"] == q_class]
-        st.markdown(f"#### {q_class} 週課表")
-        st.caption("📱 手機或小螢幕可左右滑動檢視完整週課表。")
-        st.markdown(
-            render_responsive_timetable_html(df_qc, mode="class"),
-            unsafe_allow_html=True,
-        )
-
-# ==================== 個人調代課紀錄與通知 ====================
-st.divider()
-me_code = st.session_state.get("auth_user", "").strip()
-me_name = st.session_state.get("auth_name", "").strip() or me_code
-with st.expander(f"🗂️ 我的調代課紀錄與通知（{me_name}｜{me_code}）", expanded=True):
-    tab_my_rec, tab_my_notify = st.tabs(["📋 我申請的調代課紀錄", "📩 收到其他老師的調課通知"])
-    with tab_my_rec:
-        try:
-            my_logs = load_teacher_swap_logs()
-            if not my_logs:
-                st.info("目前尚無任何個人調代課紀錄。")
-            else:
-                my_filtered = [
-                    r for r in my_logs
-                    if str(r.get("職編", "")).strip().lower() == me_code.lower()
-                ]
-                if not my_filtered:
-                    st.info("目前尚無您的調代課紀錄。")
-                else:
-                    for idx, r in enumerate(reversed(my_filtered)):
-                        r_time = r.get("時間", "")
-                        r_code = r.get("職編", "")
-                        r_leave = r.get("假別", "")
-                        r_cnt = r.get("節數", "")
-                        r_start = r.get("請假起日", "")
-                        r_end = r.get("請假迄日", "")
-                        r_sum = r.get("調代課明細", "")
-                        r_dev = r.get("裝置摘要", "")
-                        r_ip = r.get("來源IP", "")
-
-                        ci, cd = st.columns([5.2, 0.9])
-                        with ci:
-                            meta_extra = (
-                                f"｜{html.escape(r_dev)} ({html.escape(r_ip)})"
-                                if (r_dev or r_ip)
-                                else ""
-                            )
-                            st.markdown(
-                                f"<div class='cart-card'>"
-                                f"<b>{html.escape(r_time)}</b>｜{html.escape(r_leave)}（{html.escape(r_cnt)} 節）｜"
-                                f"{html.escape(r_start)}～{html.escape(r_end)}{meta_extra}<br>"
-                                f"{html.escape(r_sum)}"
-                                f"</div>",
-                                unsafe_allow_html=True,
-                            )
-                        with cd:
-                            st.markdown("<div style='height:10px;'></div>", unsafe_allow_html=True)
-                            if st.button("🗑️ 刪除", key=f"del_my_rec_{idx}_{r_time}", use_container_width=True):
-                                if delete_teacher_swap_log(r_time, r_code, r_sum):
-                                    st.success("已刪除該筆調代課紀錄。")
-                                    st.rerun()
-                                else:
-                                    st.error("刪除失敗，找不到對應資料列。")
-        except Exception as e:
-            st.warning(f"讀取『{TEACHER_SWAP_LOG_SHEET}』失敗：{e}")
-
-    with tab_my_notify:
-        try:
-            all_notifs = load_swap_notifications()
-            if not all_notifs:
-                st.info("目前尚未收到任何調課通知。")
-            else:
-                my_notifs = [
-                    n for n in all_notifs
-                    if n.get("被通知教師職編", "").lower() == me_code.lower()
-                    or n.get("被通知教師姓名", "") == me_name
-                ]
-                if not my_notifs:
-                    st.info("目前尚未收到其他老師的調課通知。")
-                else:
-                    for idx, n in enumerate(reversed(my_notifs)):
-                        n_time = n.get("通知時間", "")
-                        n_code = n.get("被通知教師職編", "")
-                        n_app = n.get("申請教師", "")
-                        n_orig = n.get("原課程", "")
-                        n_tgt = n.get("調入/對調課程", "")
-                        n_kind = n.get("類型", "")
-                        n_status = n.get("狀態", "已通知")
-
-                        c_info, c_ok, c_del = st.columns([4.4, 1.1, 0.9])
-                        with c_info:
-                            badge_color = "#1a7f37" if n_status == "已確認" else "#0969da"
-                            st.markdown(
-                                f"<div class='cart-card'>"
-                                f"<span style='background:{badge_color};color:#fff;padding:2px 8px;border-radius:6px;font-size:0.85em;font-weight:700;margin-right:6px;'>{html.escape(n_status)}</span>"
-                                f"<b>申請人：</b>{html.escape(n_app)}（{html.escape(n_kind)}）｜"
-                                f"<span style='font-size:0.88em;opacity:0.85;'>{html.escape(n_time)}</span><br>"
-                                f"<b>原課程：</b>{html.escape(n_orig)} <b>➔ 調入/對調：</b>{html.escape(n_tgt)}"
-                                f"</div>",
-                                unsafe_allow_html=True,
-                            )
-                        with c_ok:
-                            if n_status != "已確認":
-                                if st.button("✅ 確認調課", key=f"ok_notif_{idx}_{n_time}", use_container_width=True):
-                                    update_notification_status(n_time, n_code, n_orig, "已確認")
-                                    st.success("已確認！調課資訊已同步至您的課表提醒。")
-                                    st.rerun()
-                            else:
-                                st.caption("✔ 已同步")
-                        with c_del:
-                            if st.button("🗑️ 刪除", key=f"del_notif_{idx}_{n_time}", use_container_width=True):
-                                delete_swap_notification(n_time, n_code, n_orig)
-                                st.rerun()
-        except Exception as e:
-            st.warning(f"讀取『{NOTIFY_SHEET_NAME}』失敗：{e}")
-
-# ==================== 管理後台區塊（依五階層權限顯示） ====================
-role = normalize_role(st.session_state.get("auth_role", "一般"))
-st.session_state.auth_role = role
-role_level = ROLE_LEVELS.get(role, 1)
-
-if role_level >= 2:
+    # ==================== 個人調代課紀錄與通知 ====================
     st.divider()
-    user_now = st.session_state.get("auth_user", "")
+    me_code = st.session_state.get("auth_user", "").strip()
+    me_name = st.session_state.get("auth_name", "").strip() or me_code
+    with st.expander(f"🗂️ 我的調代課紀錄與通知（{me_name}｜{me_code}）", expanded=True):
+        tab_my_rec, tab_my_notify = st.tabs(["📋 我申請的調代課紀錄", "📩 收到其他老師的調課通知"])
+        with tab_my_rec:
+            try:
+                my_logs = load_teacher_swap_logs()
+                if not my_logs:
+                    st.info("目前尚無任何個人調代課紀錄。")
+                else:
+                    my_filtered = [
+                        r for r in my_logs
+                        if str(r.get("職編", "")).strip().lower() == me_code.lower()
+                    ]
+                    if not my_filtered:
+                        st.info("目前尚無您的調代課紀錄。")
+                    else:
+                        for idx, r in enumerate(reversed(my_filtered)):
+                            r_time = r.get("時間", "")
+                            r_code = r.get("職編", "")
+                            r_leave = r.get("假別", "")
+                            r_cnt = r.get("節數", "")
+                            r_start = r.get("請假起日", "")
+                            r_end = r.get("請假迄日", "")
+                            r_sum = r.get("調代課明細", "")
+                            r_dev = r.get("裝置摘要", "")
+                            r_ip = r.get("來源IP", "")
 
+                            ci, cd = st.columns([5.2, 0.9])
+                            with ci:
+                                meta_extra = (
+                                    f"｜{html.escape(r_dev)} ({html.escape(r_ip)})"
+                                    if (r_dev or r_ip)
+                                    else ""
+                                )
+                                st.markdown(
+                                    f"<div class='cart-card'>"
+                                    f"<b>{html.escape(r_time)}</b>｜{html.escape(r_leave)}（{html.escape(r_cnt)} 節）｜"
+                                    f"{html.escape(r_start)}～{html.escape(r_end)}{meta_extra}<br>"
+                                    f"{html.escape(r_sum)}"
+                                    f"</div>",
+                                    unsafe_allow_html=True,
+                                )
+                            with cd:
+                                st.markdown("<div style='height:10px;'></div>", unsafe_allow_html=True)
+                                if st.button("🗑️ 刪除", key=f"del_my_rec_{idx}_{r_time}", use_container_width=True):
+                                    if delete_teacher_swap_log(r_time, r_code, r_sum):
+                                        st.success("已刪除該筆調代課紀錄。")
+                                        st.rerun()
+                                    else:
+                                        st.error("刪除失敗，找不到對應資料列。")
+            except Exception as e:
+                st.warning(f"讀取『{TEACHER_SWAP_LOG_SHEET}』失敗：{e}")
+
+        with tab_my_notify:
+            try:
+                all_notifs = load_swap_notifications()
+                if not all_notifs:
+                    st.info("目前尚未收到任何調課通知。")
+                else:
+                    my_notifs = [
+                        n for n in all_notifs
+                        if n.get("被通知教師職編", "").lower() == me_code.lower()
+                        or n.get("被通知教師姓名", "") == me_name
+                    ]
+                    if not my_notifs:
+                        st.info("目前尚未收到其他老師的調課通知。")
+                    else:
+                        for idx, n in enumerate(reversed(my_notifs)):
+                            n_time = n.get("通知時間", "")
+                            n_code = n.get("被通知教師職編", "")
+                            n_app = n.get("申請教師", "")
+                            n_orig = n.get("原課程", "")
+                            n_tgt = n.get("調入/對調課程", "")
+                            n_kind = n.get("類型", "")
+                            n_status = n.get("狀態", "已通知")
+
+                            c_info, c_ok, c_del = st.columns([4.4, 1.1, 0.9])
+                            with c_info:
+                                badge_color = "#1a7f37" if n_status == "已確認" else "#0969da"
+                                st.markdown(
+                                    f"<div class='cart-card'>"
+                                    f"<span style='background:{badge_color};color:#fff;padding:2px 8px;border-radius:6px;font-size:0.85em;font-weight:700;margin-right:6px;'>{html.escape(n_status)}</span>"
+                                    f"<b>申請人：</b>{html.escape(n_app)}（{html.escape(n_kind)}）｜"
+                                    f"<span style='font-size:0.88em;opacity:0.85;'>{html.escape(n_time)}</span><br>"
+                                    f"<b>原課程：</b>{html.escape(n_orig)} <b>➔ 調入/對調：</b>{html.escape(n_tgt)}"
+                                    f"</div>",
+                                    unsafe_allow_html=True,
+                                )
+                            with c_ok:
+                                if n_status != "已確認":
+                                    if st.button("✅ 確認調課", key=f"ok_notif_{idx}_{n_time}", use_container_width=True):
+                                        update_notification_status(n_time, n_code, n_orig, "已確認")
+                                        st.success("已確認！調課資訊已同步至您的課表提醒。")
+                                        st.rerun()
+                                else:
+                                    st.caption("✔ 已同步")
+                            with c_del:
+                                if st.button("🗑️ 刪除", key=f"del_notif_{idx}_{n_time}", use_container_width=True):
+                                    delete_swap_notification(n_time, n_code, n_orig)
+                                    st.rerun()
+            except Exception as e:
+                st.warning(f"讀取『{NOTIFY_SHEET_NAME}』失敗：{e}")
+
+# ==================== 管理後台區塊（由左側欄切換，權限動態開關控制） ====================
+elif active_page in allowed_admin_tabs:
     st.markdown(
         f"""
         <div class='adm-header-box'>
-            <div class='adm-header-title'>🛠️ 管理後台控制中心</div>
+            <div class='adm-header-title'>🛠️ 管理後台｜{html.escape(active_page)}</div>
             <div class='adm-header-sub'>目前登入：{html.escape(user_now)} ｜ 權限階層：<b>{html.escape(role)}（Lv.{role_level}）</b></div>
         </div>
         """,
@@ -3765,473 +3912,530 @@ if role_level >= 2:
         with kc4:
             st.markdown(f"<div class='kpi-card'><div class='kpi-label'>💬 意見回饋數</div><div class='kpi-val'>{_fb_cnt}</div></div>", unsafe_allow_html=True)
 
-    tab_names = ROLE_ADMIN_TABS.get(role, [])
-    adm_tabs = st.tabs(tab_names)
-    tab_map = dict(zip(tab_names, adm_tabs))
+    if active_page == "📤 課表上傳與分析":
+        st.markdown("#### 📤 分區上傳課表並依學年度寫入 Excel／雲端試算表")
+        st.caption("支援 `.xlsx`、`.xls`、`.csv`。上傳後系統會自動分析欄位、補上「學年度」與「來源區塊」，可一鍵寫入 Google 試算表或匯出整合 Excel。")
 
-    if "📤 課表上傳與分析" in tab_map:
-        with tab_map["📤 課表上傳與分析"]:
-            st.markdown("#### 📤 分區上傳課表並依學年度寫入 Excel／雲端試算表")
-            st.caption("支援 `.xlsx`、`.xls`、`.csv`。上傳後系統會自動分析欄位、補上「學年度」與「來源區塊」，可一鍵寫入 Google 試算表或匯出整合 Excel。")
+        uc1, uc2 = st.columns([1.4, 2.6])
+        with uc1:
+            acad_year = st.text_input("學年度／學期（工作表名稱）", value="115-1", key="upload_acad_year")
+        with uc2:
+            write_mode = st.radio(
+                "寫入 Google 試算表方式",
+                ["覆蓋該學年度工作表（建議）", "附加在該學年度工作表後方"],
+                horizontal=True,
+                key="upload_write_mode",
+            )
 
-            uc1, uc2 = st.columns([1.4, 2.6])
-            with uc1:
-                acad_year = st.text_input("學年度／學期（工作表名稱）", value="115-1", key="upload_acad_year")
-            with uc2:
-                write_mode = st.radio(
-                    "寫入 Google 試算表方式",
-                    ["覆蓋該學年度工作表（建議）", "附加在該學年度工作表後方"],
-                    horizontal=True,
-                    key="upload_write_mode",
-                )
+        st.markdown("##### 📂 課表分區上傳")
+        u_col_t, u_col_g1 = st.columns(2)
+        with u_col_t:
+            st.markdown("<div class='upload-block-card'><b>👨‍🏫 教師課表區塊</b></div>", unsafe_allow_html=True)
+            file_teacher = st.file_uploader(
+                "上傳教師課表（Excel / CSV）",
+                type=["xlsx", "xls", "csv"],
+                key="up_teacher",
+            )
+        with u_col_g1:
+            st.markdown("<div class='upload-block-card'><b>1️⃣ 高一課表區塊</b></div>", unsafe_allow_html=True)
+            file_g1 = st.file_uploader(
+                "上傳高一課表（Excel / CSV）",
+                type=["xlsx", "xls", "csv"],
+                key="up_g1",
+            )
 
-            st.markdown("##### 📂 課表分區上傳")
-            u_col_t, u_col_g1 = st.columns(2)
-            with u_col_t:
-                st.markdown("<div class='upload-block-card'><b>👨‍🏫 教師課表區塊</b></div>", unsafe_allow_html=True)
-                file_teacher = st.file_uploader(
-                    "上傳教師課表（Excel / CSV）",
-                    type=["xlsx", "xls", "csv"],
-                    key="up_teacher",
-                )
-            with u_col_g1:
-                st.markdown("<div class='upload-block-card'><b>1️⃣ 高一課表區塊</b></div>", unsafe_allow_html=True)
-                file_g1 = st.file_uploader(
-                    "上傳高一課表（Excel / CSV）",
-                    type=["xlsx", "xls", "csv"],
-                    key="up_g1",
-                )
+        u_col_g2, u_col_g3 = st.columns(2)
+        with u_col_g2:
+            st.markdown("<div class='upload-block-card'><b>2️⃣ 高二課表區塊</b></div>", unsafe_allow_html=True)
+            file_g2 = st.file_uploader(
+                "上傳高二課表（Excel / CSV）",
+                type=["xlsx", "xls", "csv"],
+                key="up_g2",
+            )
+        with u_col_g3:
+            st.markdown("<div class='upload-block-card'><b>3️⃣ 高三課表區塊</b></div>", unsafe_allow_html=True)
+            file_g3 = st.file_uploader(
+                "上傳高三課表（Excel / CSV）",
+                type=["xlsx", "xls", "csv"],
+                key="up_g3",
+            )
 
-            u_col_g2, u_col_g3 = st.columns(2)
-            with u_col_g2:
-                st.markdown("<div class='upload-block-card'><b>2️⃣ 高二課表區塊</b></div>", unsafe_allow_html=True)
-                file_g2 = st.file_uploader(
-                    "上傳高二課表（Excel / CSV）",
-                    type=["xlsx", "xls", "csv"],
-                    key="up_g2",
-                )
-            with u_col_g3:
-                st.markdown("<div class='upload-block-card'><b>3️⃣ 高三課表區塊</b></div>", unsafe_allow_html=True)
-                file_g3 = st.file_uploader(
-                    "上傳高三課表（Excel / CSV）",
-                    type=["xlsx", "xls", "csv"],
-                    key="up_g3",
-                )
+        block_files = {
+            "教師課表": file_teacher,
+            "高一課表": file_g1,
+            "高二課表": file_g2,
+            "高三課表": file_g3,
+        }
+        parsed_blocks = {}
+        parse_errors = []
 
-            block_files = {
-                "教師課表": file_teacher,
-                "高一課表": file_g1,
-                "高二課表": file_g2,
-                "高三課表": file_g3,
-            }
-            parsed_blocks = {}
-            parse_errors = []
-
-            for b_name, f_obj in block_files.items():
-                if f_obj is not None:
-                    try:
-                        parsed_blocks[b_name] = parse_uploaded_timetable(f_obj, b_name, acad_year)
-                    except Exception as e:
-                        parse_errors.append(f"【{b_name}】解析失敗：{e}")
-
-            for err in parse_errors:
-                st.error(err)
-
-            if parsed_blocks:
-                st.divider()
-                st.markdown(f"#### 🔍 課表分析預覽（學年度：`{acad_year}`）")
-                m_cols = st.columns(len(parsed_blocks) + 1)
-                total_rows = 0
-                for idx, (b_name, bdf) in enumerate(parsed_blocks.items()):
-                    total_rows += len(bdf)
-                    m_cols[idx].metric(label=b_name, value=f"{len(bdf)} 筆")
-                m_cols[-1].metric(label="合計", value=f"{total_rows} 筆")
-
-                df_merged = pd.concat(list(parsed_blocks.values()), ignore_index=True)
-
-                preview_tabs = st.tabs(["全部合併預覽"] + list(parsed_blocks.keys()))
-                with preview_tabs[0]:
-                    st.dataframe(df_merged.head(100), use_container_width=True)
-                for idx, (b_name, bdf) in enumerate(parsed_blocks.items()):
-                    with preview_tabs[idx + 1]:
-                        st.dataframe(bdf.head(100), use_container_width=True)
-
-                act_c1, act_c2 = st.columns(2)
-                with act_c1:
-                    if st.button(
-                        f"☁️ 依學年度寫入 Google 試算表（課表_{acad_year}）",
-                        type="primary",
-                        use_container_width=True,
-                    ):
-                        if not acad_year.strip():
-                            st.warning("請先填寫學年度／學期！")
-                        else:
-                            try:
-                                mode_key = "replace" if "覆蓋" in write_mode else "append"
-                                with st.spinner(f"正在寫入雲端試算表「課表_{acad_year}」..."):
-                                    ws_name = write_timetable_to_gsheet_by_year(
-                                        acad_year, df_merged, mode=mode_key
-                                    )
-                                st.success(
-                                    f"✅ 已成功將 {len(df_merged)} 筆課表資料寫入 Google 試算表分頁 **`{ws_name}`**！"
-                                )
-                            except Exception as e:
-                                st.error(f"❌ 寫入 Google 試算表失敗：{e}")
-                with act_c2:
-                    try:
-                        excel_bytes = build_categorized_excel_bytes(
-                            acad_year, df_merged, parsed_blocks
-                        )
-                        st.download_button(
-                            label=f"📥 匯出整合 Excel（{acad_year}_分區課表.xlsx）",
-                            data=excel_bytes,
-                            file_name=f"{acad_year}_分區課表.xlsx",
-                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                            use_container_width=True,
-                        )
-                    except Exception as e:
-                        st.error(f"產生 Excel 失敗：{e}")
-            else:
-                st.info("👆 請在上方任一區塊上傳課表檔案，系統將自動分析並顯示預覽。")
-
-    if "🔐 登入紀錄" in tab_map:
-        with tab_map["🔐 登入紀錄"]:
-            st.markdown("#### 🔐 使用者登入來源紀錄（IP 與裝置）")
-            try:
-                l_logs = load_login_logs()
-                if not l_logs:
-                    st.info("目前尚無任何登入紀錄。")
-                else:
-                    df_ll = pd.DataFrame(l_logs)
-                    l_kw = st.text_input("關鍵字搜尋（帳號／姓名／IP／裝置）", key="login_log_kw")
-                    if l_kw.strip():
-                        mask = (
-                            df_ll.astype(str)
-                            .apply(lambda col: col.str.contains(l_kw.strip(), case=False, na=False))
-                            .any(axis=1)
-                        )
-                        df_ll = df_ll[mask]
-                    df_ll = df_ll.iloc[::-1].reset_index(drop=True)
-                    st.dataframe(df_ll, use_container_width=True)
-                    csv_ll = df_ll.to_csv(index=False).encode("utf-8-sig")
-                    st.download_button(
-                        "📊 一鍵匯出登入紀錄 CSV",
-                        data=csv_ll,
-                        file_name=f"系統登入紀錄_{now_tw.strftime('%Y%m%d')}.csv",
-                        mime="text/csv",
-                    )
-            except Exception as e:
-                st.warning(f"讀取『{LOGIN_LOG_SHEET_NAME}』失敗：{e}")
-
-    if "📥 下載紀錄查詢" in tab_map:
-        with tab_map["📥 下載紀錄查詢"]:
-            try:
-                logs = load_download_logs()
-                if not logs:
-                    st.info("目前尚無任何下載紀錄。")
-                else:
-                    df_logs = pd.DataFrame(logs)
-                    if "裝置/瀏覽器資訊" in df_logs.columns:
-                        df_logs["裝置摘要"] = (
-                            df_logs["裝置/瀏覽器資訊"].astype(str).apply(parse_device_summary)
-                        )
-                    kw = st.text_input("關鍵字搜尋（教師姓名／IP／明細）", key="log_kw")
-                    if kw.strip():
-                        mask = (
-                            df_logs.astype(str)
-                            .apply(lambda col: col.str.contains(kw.strip(), case=False, na=False))
-                            .any(axis=1)
-                        )
-                        df_logs = df_logs[mask]
-                    df_logs = df_logs.iloc[::-1].reset_index(drop=True)
-                    st.dataframe(df_logs, use_container_width=True)
-                    csv_data = df_logs.to_csv(index=False).encode("utf-8-sig")
-                    st.download_button(
-                        "📊 一鍵匯出下載紀錄 CSV",
-                        data=csv_data,
-                        file_name=f"調代課下載紀錄_{now_tw.strftime('%Y%m%d')}.csv",
-                        mime="text/csv",
-                    )
-            except Exception as e:
-                st.warning(f"讀取『{LOG_SHEET_NAME}』失敗：{e}")
-
-    if "✏️ 變更課程／授課老師" in tab_map:
-        with tab_map["✏️ 變更課程／授課老師"]:
-            st.markdown("#### ✏️ 變更課程內容名稱與授課老師")
-            ec1, ec2, ec3 = st.columns([1.2, 1, 1])
-            with ec1:
-                ed_class = st.selectbox("選擇班級", class_list, key="ed_class")
-            with ec2:
-                ed_day = st.selectbox("選擇星期", DAYS, key="ed_day")
-            with ec3:
-                ed_period = st.selectbox("選擇節次", PERIODS, key="ed_period")
-
-            cur_df = df_total[
-                (df_total["班級名稱"] == ed_class)
-                & (df_total["星期"] == ed_day)
-                & (df_total["節次"] == ed_period)
-            ]
-            if len(cur_df) == 0:
-                st.info("該時段目前無排課資料。")
-            else:
-                cur_row = cur_df.iloc[0]
-                st.caption(
-                    f"目前資料：**科目**：{cur_row['科目']}　｜　"
-                    f"**授課老師**：{cur_row['教師姓名']}　｜　"
-                    f"**教室/備註**：{cur_row.get('教室/備註', '')}"
-                )
-                all_teachers_list = sorted(
-                    [t for t in df_total["教師姓名"].unique() if t and t != "(無指定教師/跑班)"]
-                )
-                default_t_idx = (
-                    all_teachers_list.index(cur_row["教師姓名"])
-                    if cur_row["教師姓名"] in all_teachers_list
-                    else 0
-                )
-
-                nc1, nc2, nc3 = st.columns([1.4, 1.4, 1.2])
-                with nc1:
-                    new_subj = st.text_input("新課程內容（科目名稱）", value=cur_row["科目"], key=f"ns_{ed_class}_{ed_day}_{ed_period}")
-                with nc2:
-                    new_t = st.selectbox("新授課老師", all_teachers_list, index=default_t_idx, key=f"nt_{ed_class}_{ed_day}_{ed_period}")
-                with nc3:
-                    new_room = st.text_input("教室/備註", value=cur_row.get("教室/備註", ""), key=f"nr_{ed_class}_{ed_day}_{ed_period}")
-
-                if st.button("💾 儲存變更並同步課表", type="primary"):
-                    try:
-                        with st.spinner("正在寫入主課表並記錄異動..."):
-                            update_timetable_cell(
-                                ed_class, ed_day, ed_period,
-                                new_subj, new_t, new_room, user_now,
-                            )
-                        st.success(f"✅ 已更新 {ed_class} 星期{ed_day} {ed_period}：{new_subj}（{new_t}）！")
-                        st.rerun()
-                    except Exception as e:
-                        st.error(f"更新失敗：{e}")
-
-    if "📝 課表異動紀錄" in tab_map:
-        with tab_map["📝 課表異動紀錄"]:
-            try:
-                a_logs = load_audit_logs()
-                if not a_logs:
-                    st.info("目前尚無任何課表異動紀錄。")
-                else:
-                    df_al = pd.DataFrame(a_logs)
-                    if role == "教學組":
-                        scope = st.radio("檢視範圍", ["只看我的異動", "查看全校異動"], horizontal=True)
-                        if scope == "只看我的異動" and "操作者" in df_al.columns:
-                            df_al = df_al[df_al["操作者"] == user_now]
-                    st.dataframe(df_al.iloc[::-1].reset_index(drop=True), use_container_width=True)
-            except Exception as e:
-                st.warning(f"讀取『{AUDIT_SHEET_NAME}』失敗：{e}")
-
-    if "⚙️ 系統功能開關" in tab_map:
-        with tab_map["⚙️ 系統功能開關"]:
-            st.caption("切換開關後按「儲存設定」，所有使用者將在 15 秒內同步生效。（僅最高權限、高權限、網管可見）")
-            new_swap = st.toggle("啟用「調代課查詢及出單」", value=sys_flags["enable_swap"])
-            new_teacher = st.toggle("啟用「各科教師課表查詢」", value=sys_flags["enable_teacher_query"])
-            new_class = st.toggle("啟用「各班級課表查詢」", value=sys_flags["enable_class_query"])
-            if st.button("💾 儲存功能開關設定", type="primary"):
+        for b_name, f_obj in block_files.items():
+            if f_obj is not None:
                 try:
-                    ws_cfg = get_or_create_worksheet(
-                        get_gsheet_workbook(),
-                        CONFIG_SHEET_NAME,
-                        ["設定鍵", "設定值", "說明"],
-                    )
-                    ws_cfg.clear()
-                    ws_cfg.append_rows([
-                        ["設定鍵", "設定值", "說明"],
-                        ["enable_swap", "ON" if new_swap else "OFF", "調代課查詢及出單"],
-                        ["enable_teacher_query", "ON" if new_teacher else "OFF", "各科教師課表查詢"],
-                        ["enable_class_query", "ON" if new_class else "OFF", "各班級課表查詢"],
-                    ])
-                    load_system_flags.clear()
-                    st.success("✅ 功能開關設定已更新！")
-                    st.rerun()
+                    parsed_blocks[b_name] = parse_uploaded_timetable(f_obj, b_name, acad_year)
                 except Exception as e:
-                    st.error(f"寫入『{CONFIG_SHEET_NAME}』失敗：{e}")
+                    parse_errors.append(f"【{b_name}】解析失敗：{e}")
 
-    if "👥 帳號管理" in tab_map:
-        with tab_map["👥 帳號管理"]:
-            if st.session_state.acc_alert:
-                lv, msg = st.session_state.acc_alert
-                if lv == "success":
-                    st.success(msg)
-                elif lv == "warning":
-                    st.warning(msg)
-                else:
-                    st.error(msg)
-                st.session_state.acc_alert = None
+        for err in parse_errors:
+            st.error(err)
 
-            manageable_roles = get_manageable_roles(role)
-            if not manageable_roles:
-                st.error("🚫 您沒有權限新增或管理帳號。")
-            else:
-                st.markdown("#### ➕ 新增帳號（密碼自動以 SHA-256 加密儲存）")
-                ac1, ac2, ac3, ac4 = st.columns([1.2, 1.2, 1.2, 1.2])
-                with ac1:
-                    new_acc_u = st.text_input("新帳號", key="new_acc_u")
-                with ac2:
-                    new_acc_p = st.text_input("密碼（至少 4 碼）", type="password", key="new_acc_p")
-                with ac3:
-                    new_acc_n = st.text_input("姓名/職稱", key="new_acc_n")
-                with ac4:
-                    new_acc_r = st.selectbox("權限階層", manageable_roles, key="new_acc_r")
+        if parsed_blocks:
+            st.divider()
+            st.markdown(f"#### 🔍 課表分析預覽（學年度：`{acad_year}`）")
+            m_cols = st.columns(len(parsed_blocks) + 1)
+            total_rows = 0
+            for idx, (b_name, bdf) in enumerate(parsed_blocks.items()):
+                total_rows += len(bdf)
+                m_cols[idx].metric(label=b_name, value=f"{len(bdf)} 筆")
+            m_cols[-1].metric(label="合計", value=f"{total_rows} 筆")
 
-                if st.button("➕ 新增帳號", type="primary"):
-                    if not _clean_text(new_acc_u) or not _clean_text(new_acc_p):
-                        st.warning("⚠️ 請填寫「帳號」與「密碼」。")
-                    elif new_acc_r not in manageable_roles:
-                        st.error("❌ 您沒有權限建立該階層帳號。")
+            df_merged = pd.concat(list(parsed_blocks.values()), ignore_index=True)
+
+            preview_tabs = st.tabs(["全部合併預覽"] + list(parsed_blocks.keys()))
+            with preview_tabs[0]:
+                st.dataframe(df_merged.head(100), use_container_width=True)
+            for idx, (b_name, bdf) in enumerate(parsed_blocks.items()):
+                with preview_tabs[idx + 1]:
+                    st.dataframe(bdf.head(100), use_container_width=True)
+
+            act_c1, act_c2 = st.columns(2)
+            with act_c1:
+                if st.button(
+                    f"☁️ 依學年度寫入 Google 試算表（課表_{acad_year}）",
+                    type="primary",
+                    use_container_width=True,
+                ):
+                    if not acad_year.strip():
+                        st.warning("請先填寫學年度／學期！")
                     else:
                         try:
-                            create_new_account(
-                                new_acc_u,
-                                new_acc_p,
-                                user_name=new_acc_n,
-                                role=new_acc_r,
-                                operator_user=user_now,
-                                operator_role=role,
+                            mode_key = "replace" if "覆蓋" in write_mode else "append"
+                            with st.spinner(f"正在寫入雲端試算表「課表_{acad_year}」..."):
+                                ws_name = write_timetable_to_gsheet_by_year(
+                                    acad_year, df_merged, mode=mode_key
+                                )
+                            st.success(
+                                f"✅ 已成功將 {len(df_merged)} 筆課表資料寫入 Google 試算表分頁 **`{ws_name}`**！"
                             )
-                            st.session_state.acc_alert = (
-                                "success",
-                                f"✅ 已建立帳號：{_clean_text(new_acc_u)}｜階層：{new_acc_r}（密碼已 SHA-256 加密）",
-                            )
-                            st.rerun()
                         except Exception as e:
-                            st.session_state.acc_alert = ("error", f"❌ 建立失敗：{e}")
-                            st.rerun()
-
-                if role == "最高權限":
-                    st.divider()
-                    if st.button("🔐 一鍵將舊明碼批次轉換為 SHA-256 加密"):
-                        try:
-                            cnt = migrate_plaintext_passwords_to_sha256(
-                                operator_user=user_now,
-                                operator_role=role,
-                            )
-                            st.session_state.acc_alert = (
-                                "success",
-                                f"✅ 轉換完成！共將 {cnt} 筆舊明碼帳號升級為 SHA-256 加密。"
-                                if cnt > 0
-                                else "✅ 所有帳號皆已完成 SHA-256 加密，無需轉換。",
-                            )
-                            st.rerun()
-                        except Exception as e:
-                            st.session_state.acc_alert = ("error", f"❌ 轉換失敗：{e}")
-                            st.rerun()
-
+                            st.error(f"❌ 寫入 Google 試算表失敗：{e}")
+            with act_c2:
                 try:
-                    accs = load_hr_accounts()
-                    if accs:
-                        st.divider()
-                        st.markdown("#### 👥 現有帳號清單")
-                        display_rows = []
-                        for r in accs:
-                            u_item = _clean_text(r.get("帳號", ""))
-                            p_item = _clean_text(r.get("密碼", ""))
-                            n_item = _clean_text(r.get("姓名", ""))
-                            r_norm = normalize_role(r.get("角色", "一般"))
-                            t_item = _clean_text(r.get("建立時間", ""))
-                            display_rows.append({
-                                "帳號": u_item,
-                                "姓名": n_item,
-                                "權限階層": f"{r_norm} (Lv.{ROLE_LEVELS.get(r_norm, 1)})",
-                                "密碼加密狀態": "🔒 SHA-256 已加密" if is_sha256_hash(p_item) else "⚠️ 舊明碼",
-                                "建立時間": t_item,
-                            })
-                        st.dataframe(pd.DataFrame(display_rows), use_container_width=True)
+                    excel_bytes = build_categorized_excel_bytes(
+                        acad_year, df_merged, parsed_blocks
+                    )
+                    st.download_button(
+                        label=f"📥 匯出整合 Excel（{acad_year}_分區課表.xlsx）",
+                        data=excel_bytes,
+                        file_name=f"{acad_year}_分區課表.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True,
+                    )
+                except Exception as e:
+                    st.error(f"產生 Excel 失敗：{e}")
+        else:
+            st.info("👆 請在上方任一區塊上傳課表檔案，系統將自動分析並顯示預覽。")
 
-                        # 僅允許調整／刪除權限低於自己（最高權限可管理除自己以外全部）
-                        editable_accs = []
-                        for r in accs:
-                            u_item = _clean_text(r.get("帳號", ""))
-                            r_norm = normalize_role(r.get("角色", "一般"))
-                            if not u_item or u_item.lower() == user_now.lower():
-                                continue
-                            if role == "最高權限" or ROLE_LEVELS.get(r_norm, 1) < role_level:
-                                editable_accs.append((u_item, r_norm))
+    elif active_page == "🔐 登入紀錄":
+        st.markdown("#### 🔐 使用者登入來源紀錄（IP 與裝置）")
+        try:
+            l_logs = load_login_logs()
+            if not l_logs:
+                st.info("目前尚無任何登入紀錄。")
+            else:
+                df_ll = pd.DataFrame(l_logs)
+                l_kw = st.text_input("關鍵字搜尋（帳號／姓名／IP／裝置）", key="login_log_kw")
+                if l_kw.strip():
+                    mask = (
+                        df_ll.astype(str)
+                        .apply(lambda col: col.str.contains(l_kw.strip(), case=False, na=False))
+                        .any(axis=1)
+                    )
+                    df_ll = df_ll[mask]
+                df_ll = df_ll.iloc[::-1].reset_index(drop=True)
+                st.dataframe(df_ll, use_container_width=True)
+                csv_ll = df_ll.to_csv(index=False).encode("utf-8-sig")
+                st.download_button(
+                    "📊 一鍵匯出登入紀錄 CSV",
+                    data=csv_ll,
+                    file_name=f"系統登入紀錄_{now_tw.strftime('%Y%m%d')}.csv",
+                    mime="text/csv",
+                )
+        except Exception as e:
+            st.warning(f"讀取『{LOGIN_LOG_SHEET_NAME}』失敗：{e}")
 
-                        if editable_accs:
-                            st.markdown("#### 🎚️ 調整帳號權限階層／刪除帳號")
-                            ed_labels = [f"{u_i}（目前：{r_i}）" for u_i, r_i in editable_accs]
-                            mc1, mc2, mc3 = st.columns([2, 1.4, 1.2])
-                            with mc1:
-                                pick_acc_idx = st.selectbox(
-                                    "選擇目標帳號",
-                                    range(len(editable_accs)),
-                                    format_func=lambda i: ed_labels[i],
-                                    key="mgr_target_acc",
-                                )
-                                target_u, target_cur_role = editable_accs[pick_acc_idx]
-                            with mc2:
-                                default_role_idx = (
-                                    manageable_roles.index(target_cur_role)
-                                    if target_cur_role in manageable_roles
-                                    else 0
-                                )
-                                target_new_role = st.selectbox(
-                                    "變更為階層",
-                                    manageable_roles,
-                                    index=default_role_idx,
-                                    key="mgr_new_role",
-                                )
-                            with mc3:
-                                st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
-                                if st.button("💾 更新階層", use_container_width=True):
-                                    try:
-                                        if update_account_role(
-                                            target_u,
-                                            target_new_role,
-                                            operator_user=user_now,
-                                            operator_role=role,
-                                        ):
-                                            st.session_state.acc_alert = (
-                                                "success",
-                                                f"✅ 已將帳號「{target_u}」調整為「{target_new_role}」。",
-                                            )
-                                        else:
-                                            st.session_state.acc_alert = ("warning", f"⚠️ 找不到帳號：{target_u}")
-                                    except Exception as e:
-                                        st.session_state.acc_alert = ("error", f"❌ 更新失敗：{e}")
-                                    st.rerun()
+    elif active_page == "📥 下載紀錄查詢":
+        try:
+            logs = load_download_logs()
+            if not logs:
+                st.info("目前尚無任何下載紀錄。")
+            else:
+                df_logs = pd.DataFrame(logs)
+                if "裝置/瀏覽器資訊" in df_logs.columns:
+                    df_logs["裝置摘要"] = (
+                        df_logs["裝置/瀏覽器資訊"].astype(str).apply(parse_device_summary)
+                    )
+                kw = st.text_input("關鍵字搜尋（教師姓名／IP／明細）", key="log_kw")
+                if kw.strip():
+                    mask = (
+                        df_logs.astype(str)
+                        .apply(lambda col: col.str.contains(kw.strip(), case=False, na=False))
+                        .any(axis=1)
+                    )
+                    df_logs = df_logs[mask]
+                df_logs = df_logs.iloc[::-1].reset_index(drop=True)
+                st.dataframe(df_logs, use_container_width=True)
+                csv_data = df_logs.to_csv(index=False).encode("utf-8-sig")
+                st.download_button(
+                    "📊 一鍵匯出下載紀錄 CSV",
+                    data=csv_data,
+                    file_name=f"調代課下載紀錄_{now_tw.strftime('%Y%m%d')}.csv",
+                    mime="text/csv",
+                )
+        except Exception as e:
+            st.warning(f"讀取『{LOG_SHEET_NAME}』失敗：{e}")
 
-                            if st.button(f"🗑️ 刪除帳號「{target_u}」"):
+    elif active_page == "✏️ 變更課程／授課老師":
+        st.markdown("#### ✏️ 變更課程內容名稱與授課老師")
+        ec1, ec2, ec3 = st.columns([1.2, 1, 1])
+        with ec1:
+            ed_class = st.selectbox("選擇班級", class_list, key="ed_class")
+        with ec2:
+            ed_day = st.selectbox("選擇星期", DAYS, key="ed_day")
+        with ec3:
+            ed_period = st.selectbox("選擇節次", PERIODS, key="ed_period")
+
+        cur_df = df_total[
+            (df_total["班級名稱"] == ed_class)
+            & (df_total["星期"] == ed_day)
+            & (df_total["節次"] == ed_period)
+        ]
+        if len(cur_df) == 0:
+            st.info("該時段目前無排課資料。")
+        else:
+            cur_row = cur_df.iloc[0]
+            st.caption(
+                f"目前資料：**科目**：{cur_row['科目']}　｜　"
+                f"**授課老師**：{cur_row['教師姓名']}　｜　"
+                f"**教室/備註**：{cur_row.get('教室/備註', '')}"
+            )
+            all_teachers_list = sorted(
+                [t for t in df_total["教師姓名"].unique() if t and t != "(無指定教師/跑班)"]
+            )
+            default_t_idx = (
+                all_teachers_list.index(cur_row["教師姓名"])
+                if cur_row["教師姓名"] in all_teachers_list
+                else 0
+            )
+
+            nc1, nc2, nc3 = st.columns([1.4, 1.4, 1.2])
+            with nc1:
+                new_subj = st.text_input("新課程內容（科目名稱）", value=cur_row["科目"], key=f"ns_{ed_class}_{ed_day}_{ed_period}")
+            with nc2:
+                new_t = st.selectbox("新授課老師", all_teachers_list, index=default_t_idx, key=f"nt_{ed_class}_{ed_day}_{ed_period}")
+            with nc3:
+                new_room = st.text_input("教室/備註", value=cur_row.get("教室/備註", ""), key=f"nr_{ed_class}_{ed_day}_{ed_period}")
+
+            if st.button("💾 儲存變更並同步課表", type="primary"):
+                try:
+                    with st.spinner("正在寫入主課表並記錄異動..."):
+                        update_timetable_cell(
+                            ed_class, ed_day, ed_period,
+                            new_subj, new_t, new_room, user_now,
+                        )
+                    st.success(f"✅ 已更新 {ed_class} 星期{ed_day} {ed_period}：{new_subj}（{new_t}）！")
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"更新失敗：{e}")
+
+    elif active_page == "📝 課表異動紀錄":
+        try:
+            a_logs = load_audit_logs()
+            if not a_logs:
+                st.info("目前尚無任何課表異動紀錄。")
+            else:
+                df_al = pd.DataFrame(a_logs)
+                if role == "教學組":
+                    scope = st.radio("檢視範圍", ["只看我的異動", "查看全校異動"], horizontal=True)
+                    if scope == "只看我的異動" and "操作者" in df_al.columns:
+                        df_al = df_al[df_al["操作者"] == user_now]
+                st.dataframe(df_al.iloc[::-1].reset_index(drop=True), use_container_width=True)
+        except Exception as e:
+            st.warning(f"讀取『{AUDIT_SHEET_NAME}』失敗：{e}")
+
+    elif active_page == "⚙️ 系統功能開關":
+        st.caption("切換開關後按「儲存設定」，所有使用者將在 15 秒內同步生效。（可見階層由「最高權限」於『🛡️ 權限開關設定』調整）")
+        new_swap = st.toggle("啟用「調代課查詢及出單」", value=sys_flags["enable_swap"])
+        new_teacher = st.toggle("啟用「各科教師課表查詢」", value=sys_flags["enable_teacher_query"])
+        new_class = st.toggle("啟用「各班級課表查詢」", value=sys_flags["enable_class_query"])
+        if st.button("💾 儲存功能開關設定", type="primary"):
+            try:
+                ws_cfg = get_or_create_worksheet(
+                    get_gsheet_workbook(),
+                    CONFIG_SHEET_NAME,
+                    ["設定鍵", "設定值", "說明"],
+                )
+                ws_cfg.clear()
+                ws_cfg.append_rows([
+                    ["設定鍵", "設定值", "說明"],
+                    ["enable_swap", "ON" if new_swap else "OFF", "調代課查詢及出單"],
+                    ["enable_teacher_query", "ON" if new_teacher else "OFF", "各科教師課表查詢"],
+                    ["enable_class_query", "ON" if new_class else "OFF", "各班級課表查詢"],
+                ])
+                load_system_flags.clear()
+                st.success("✅ 功能開關設定已更新！")
+                st.rerun()
+            except Exception as e:
+                st.error(f"寫入『{CONFIG_SHEET_NAME}』失敗：{e}")
+
+    elif active_page == "👥 帳號管理":
+        if st.session_state.acc_alert:
+            lv, msg = st.session_state.acc_alert
+            if lv == "success":
+                st.success(msg)
+            elif lv == "warning":
+                st.warning(msg)
+            else:
+                st.error(msg)
+            st.session_state.acc_alert = None
+
+        manageable_roles = get_manageable_roles(role)
+        if not manageable_roles:
+            st.error("🚫 您沒有權限新增或管理帳號。")
+        else:
+            st.markdown("#### ➕ 新增帳號（密碼自動以 SHA-256 加密儲存）")
+            ac1, ac2, ac3, ac4 = st.columns([1.2, 1.2, 1.2, 1.2])
+            with ac1:
+                new_acc_u = st.text_input("新帳號", key="new_acc_u")
+            with ac2:
+                new_acc_p = st.text_input("密碼（至少 4 碼）", type="password", key="new_acc_p")
+            with ac3:
+                new_acc_n = st.text_input("姓名/職稱", key="new_acc_n")
+            with ac4:
+                new_acc_r = st.selectbox("權限階層", manageable_roles, key="new_acc_r")
+
+            if st.button("➕ 新增帳號", type="primary"):
+                if not _clean_text(new_acc_u) or not _clean_text(new_acc_p):
+                    st.warning("⚠️ 請填寫「帳號」與「密碼」。")
+                elif new_acc_r not in manageable_roles:
+                    st.error("❌ 您沒有權限建立該階層帳號。")
+                else:
+                    try:
+                        create_new_account(
+                            new_acc_u,
+                            new_acc_p,
+                            user_name=new_acc_n,
+                            role=new_acc_r,
+                            operator_user=user_now,
+                            operator_role=role,
+                        )
+                        st.session_state.acc_alert = (
+                            "success",
+                            f"✅ 已建立帳號：{_clean_text(new_acc_u)}｜階層：{new_acc_r}（密碼已 SHA-256 加密）",
+                        )
+                        st.rerun()
+                    except Exception as e:
+                        st.session_state.acc_alert = ("error", f"❌ 建立失敗：{e}")
+                        st.rerun()
+
+            if role == "最高權限":
+                st.divider()
+                if st.button("🔐 一鍵將舊明碼批次轉換為 SHA-256 加密"):
+                    try:
+                        cnt = migrate_plaintext_passwords_to_sha256(
+                            operator_user=user_now,
+                            operator_role=role,
+                        )
+                        st.session_state.acc_alert = (
+                            "success",
+                            f"✅ 轉換完成！共將 {cnt} 筆舊明碼帳號升級為 SHA-256 加密。"
+                            if cnt > 0
+                            else "✅ 所有帳號皆已完成 SHA-256 加密，無需轉換。",
+                        )
+                        st.rerun()
+                    except Exception as e:
+                        st.session_state.acc_alert = ("error", f"❌ 轉換失敗：{e}")
+                        st.rerun()
+
+            try:
+                accs = load_hr_accounts()
+                if accs:
+                    st.divider()
+                    st.markdown("#### 👥 現有帳號清單")
+                    display_rows = []
+                    for r in accs:
+                        u_item = _clean_text(r.get("帳號", ""))
+                        p_item = _clean_text(r.get("密碼", ""))
+                        n_item = _clean_text(r.get("姓名", ""))
+                        r_norm = normalize_role(r.get("角色", "一般"))
+                        t_item = _clean_text(r.get("建立時間", ""))
+                        display_rows.append({
+                            "帳號": u_item,
+                            "姓名": n_item,
+                            "權限階層": f"{r_norm} (Lv.{ROLE_LEVELS.get(r_norm, 1)})",
+                            "密碼加密狀態": "🔒 SHA-256 已加密" if is_sha256_hash(p_item) else "⚠️ 舊明碼",
+                            "建立時間": t_item,
+                        })
+                    st.dataframe(pd.DataFrame(display_rows), use_container_width=True)
+
+                    # 僅允許調整／刪除權限低於自己（最高權限可管理除自己以外全部）
+                    editable_accs = []
+                    for r in accs:
+                        u_item = _clean_text(r.get("帳號", ""))
+                        r_norm = normalize_role(r.get("角色", "一般"))
+                        if not u_item or u_item.lower() == user_now.lower():
+                            continue
+                        if role == "最高權限" or (r_norm in manageable_roles and ROLE_LEVELS.get(r_norm, 1) < role_level):
+                            editable_accs.append((u_item, r_norm))
+
+                    if editable_accs:
+                        st.markdown("#### 🎚️ 調整帳號權限階層／刪除帳號")
+                        ed_labels = [f"{u_i}（目前：{r_i}）" for u_i, r_i in editable_accs]
+                        mc1, mc2, mc3 = st.columns([2, 1.4, 1.2])
+                        with mc1:
+                            pick_acc_idx = st.selectbox(
+                                "選擇目標帳號",
+                                range(len(editable_accs)),
+                                format_func=lambda i: ed_labels[i],
+                                key="mgr_target_acc",
+                            )
+                            target_u, target_cur_role = editable_accs[pick_acc_idx]
+                        with mc2:
+                            default_role_idx = (
+                                manageable_roles.index(target_cur_role)
+                                if target_cur_role in manageable_roles
+                                else 0
+                            )
+                            target_new_role = st.selectbox(
+                                "變更為階層",
+                                manageable_roles,
+                                index=default_role_idx,
+                                key="mgr_new_role",
+                            )
+                        with mc3:
+                            st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
+                            if st.button("💾 更新階層", use_container_width=True):
                                 try:
-                                    deleted = delete_user_account(
+                                    if update_account_role(
                                         target_u,
+                                        target_new_role,
                                         operator_user=user_now,
                                         operator_role=role,
-                                    )
-                                    st.session_state.acc_alert = (
-                                        ("success", f"🗑️ 已成功刪除帳號：{target_u}")
-                                        if deleted
-                                        else ("warning", f"⚠️ 找不到帳號：{target_u}")
-                                    )
+                                    ):
+                                        st.session_state.acc_alert = (
+                                            "success",
+                                            f"✅ 已將帳號「{target_u}」調整為「{target_new_role}」。",
+                                        )
+                                    else:
+                                        st.session_state.acc_alert = ("warning", f"⚠️ 找不到帳號：{target_u}")
                                 except Exception as e:
-                                    st.session_state.acc_alert = ("error", f"❌ 刪除失敗：{e}")
+                                    st.session_state.acc_alert = ("error", f"❌ 更新失敗：{e}")
                                 st.rerun()
-                except Exception as e:
-                    st.warning(f"讀取『{ACCOUNT_SHEET_NAME}』失敗：{e}")
 
-    if "💬 意見回饋" in tab_map:
-        with tab_map["💬 意見回饋"]:
-            try:
-                fbs = load_feedbacks()
-                if not fbs:
-                    st.info("目前尚無任何意見回饋。")
-                else:
-                    df_fb = pd.DataFrame(fbs).iloc[::-1].reset_index(drop=True)
-                    st.dataframe(df_fb, use_container_width=True)
-                    csv_fb = df_fb.to_csv(index=False).encode("utf-8-sig")
-                    st.download_button(
-                        "📊 匯出意見回饋 CSV",
-                        data=csv_fb,
-                        file_name=f"系統意見回饋_{now_tw.strftime('%Y%m%d')}.csv",
-                        mime="text/csv",
-                    )
+                        if st.button(f"🗑️ 刪除帳號「{target_u}」"):
+                            try:
+                                deleted = delete_user_account(
+                                    target_u,
+                                    operator_user=user_now,
+                                    operator_role=role,
+                                )
+                                st.session_state.acc_alert = (
+                                    ("success", f"🗑️ 已成功刪除帳號：{target_u}")
+                                    if deleted
+                                    else ("warning", f"⚠️ 找不到帳號：{target_u}")
+                                )
+                            except Exception as e:
+                                st.session_state.acc_alert = ("error", f"❌ 刪除失敗：{e}")
+                            st.rerun()
             except Exception as e:
-                st.warning(f"讀取『{FEEDBACK_SHEET_NAME}』失敗：{e}")
+                st.warning(f"讀取『{ACCOUNT_SHEET_NAME}』失敗：{e}")
+
+    elif active_page == "💬 意見回饋":
+        try:
+            fbs = load_feedbacks()
+            if not fbs:
+                st.info("目前尚無任何意見回饋。")
+            else:
+                df_fb = pd.DataFrame(fbs).iloc[::-1].reset_index(drop=True)
+                st.dataframe(df_fb, use_container_width=True)
+                csv_fb = df_fb.to_csv(index=False).encode("utf-8-sig")
+                st.download_button(
+                    "📊 匯出意見回饋 CSV",
+                    data=csv_fb,
+                    file_name=f"系統意見回饋_{now_tw.strftime('%Y%m%d')}.csv",
+                    mime="text/csv",
+                )
+        except Exception as e:
+            st.warning(f"讀取『{FEEDBACK_SHEET_NAME}』失敗：{e}")
+
+    elif active_page == PERM_CONFIG_TAB_NAME and role == "最高權限":
+        if st.session_state.perm_alert:
+            lv, msg = st.session_state.perm_alert
+            if lv == "success":
+                st.success(msg)
+            else:
+                st.error(msg)
+            st.session_state.perm_alert = None
+
+        st.caption(
+            "使用開關設定向下各階層（高權限、教學組、網管、一般）的後台功能與「帳號管理」可控制階層。"
+            "「最高權限」永遠保留所有權限且不可被關閉；儲存後所有使用者將於 15 秒內同步生效。"
+        )
+        new_tab_matrix = {}
+        new_mgr_matrix = {}
+
+        for target_role in DOWNSTREAM_ROLES:
+            t_lv = ROLE_LEVELS[target_role]
+            cur_tabs = perm_cfg["tabs"].get(target_role, [])
+            cur_mgr = perm_cfg["manage_roles"].get(target_role, [])
+
+            with st.expander(f"🎚️ {target_role}（Lv.{t_lv}）", expanded=True):
+                st.markdown("**① 後台功能開關**")
+                t_cols = st.columns(4)
+                picked_tabs = []
+                for idx, feat in enumerate(ALL_ADMIN_FEATURES):
+                    with t_cols[idx % 4]:
+                        if st.toggle(
+                            feat,
+                            value=(feat in cur_tabs),
+                            key=f"perm_tab_{target_role}_{idx}",
+                        ):
+                            picked_tabs.append(feat)
+                new_tab_matrix[target_role] = picked_tabs
+
+                lower_roles = [r for r in ["教學組", "網管", "一般"] if ROLE_LEVELS[r] < t_lv]
+                st.markdown("**② 「帳號管理」向下可管理階層開關**")
+                if not lower_roles:
+                    st.caption("此階層已是最低階層（Lv.1），依規定不可向下管理任何階層帳號。")
+                    new_mgr_matrix[target_role] = []
+                else:
+                    m_cols = st.columns(len(lower_roles))
+                    picked_mgr = []
+                    for m_idx, sub_r in enumerate(lower_roles):
+                        with m_cols[m_idx]:
+                            if st.toggle(
+                                f"可管理「{sub_r}」",
+                                value=(sub_r in cur_mgr),
+                                key=f"perm_mgr_{target_role}_{sub_r}",
+                            ):
+                                picked_mgr.append(sub_r)
+                    new_mgr_matrix[target_role] = picked_mgr
+                    if "👥 帳號管理" not in picked_tabs and picked_mgr:
+                        st.caption("💡 提醒：上方「👥 帳號管理」目前為關閉狀態，開啟後此階層才會看到帳號管理選單。")
+
+        if st.button("💾 儲存權限開關設定", type="primary", use_container_width=True, key="btn_save_role_perms"):
+            try:
+                save_role_permissions(
+                    new_tab_matrix,
+                    new_mgr_matrix,
+                    operator_user=user_now,
+                    operator_role=role,
+                )
+                st.session_state.perm_alert = ("success", "✅ 權限開關已寫入『權限設定』工作表，15 秒內全體同步生效！")
+                st.rerun()
+            except Exception as e:
+                st.session_state.perm_alert = ("error", f"❌ 儲存權限設定失敗：{e}")
+                st.rerun()
 
 # ---------- 意見回饋／問題回報區 ----------
 st.divider()
