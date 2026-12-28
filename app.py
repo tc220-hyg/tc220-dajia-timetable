@@ -26,8 +26,6 @@ import struct
 import threading
 import zlib
 import streamlit.components.v1 as components
-import hashlib
-import streamlit as st
 
 st.set_page_config(
     page_title="臺中市立大甲高中 115-1 課表查詢與調代課系統",
@@ -66,6 +64,8 @@ ROLE_LEVELS = {
     "一般": 1,
 }
 
+LOGIN_ALERT_TAB_NAME = "📧 登入異常 Email 通知設定"
+
 ROLE_ADMIN_TABS = {
     "最高權限": [
         "📤 課表上傳與分析",
@@ -74,6 +74,7 @@ ROLE_ADMIN_TABS = {
         "✏️ 變更課程／授課老師",
         "📝 課表異動紀錄",
         "⚙️ 系統功能開關",
+        LOGIN_ALERT_TAB_NAME,
         "👥 帳號管理",
         "💬 意見回饋",
     ],
@@ -97,6 +98,7 @@ ROLE_ADMIN_TABS = {
     "網管": [
         "🔐 登入紀錄",
         "⚙️ 系統功能開關",
+        LOGIN_ALERT_TAB_NAME,
         "👥 帳號管理",
         "💬 意見回饋",
     ],
@@ -129,6 +131,7 @@ ALL_ADMIN_FEATURES = [
     "✏️ 變更課程／授課老師",
     "📝 課表異動紀錄",
     "⚙️ 系統功能開關",
+    LOGIN_ALERT_TAB_NAME,
     "👥 帳號管理",
     "💬 意見回饋",
 ]
@@ -156,6 +159,7 @@ def load_role_permissions() -> dict:
         parsed_tabs = {r: [] for r in DOWNSTREAM_ROLES}
         parsed_mgr = {r: [] for r in DOWNSTREAM_ROLES}
         seen_tab_role = set()
+        seen_tab_items = {r: set() for r in DOWNSTREAM_ROLES}
         seen_mgr_role = set()
 
         for row in records:
@@ -168,6 +172,7 @@ def load_role_permissions() -> dict:
 
             if cfg_type == "後台功能":
                 seen_tab_role.add(r_name)
+                seen_tab_items[r_name].add(item)
                 if enabled and item in ALL_ADMIN_FEATURES and item not in parsed_tabs[r_name]:
                     parsed_tabs[r_name].append(item)
             elif cfg_type == "可管理階層":
@@ -183,7 +188,11 @@ def load_role_permissions() -> dict:
 
         for r_name in DOWNSTREAM_ROLES:
             if r_name in seen_tab_role:
-                tab_perms[r_name] = [f for f in ALL_ADMIN_FEATURES if f in parsed_tabs[r_name]]
+                effective_tabs = set(parsed_tabs[r_name])
+                for feat in ALL_ADMIN_FEATURES:
+                    if feat not in seen_tab_items[r_name] and feat in ROLE_ADMIN_TABS.get(r_name, []):
+                        effective_tabs.add(feat)
+                tab_perms[r_name] = [f for f in ALL_ADMIN_FEATURES if f in effective_tabs]
             if r_name in seen_mgr_role:
                 manage_perms[r_name] = [
                     x for x in ["一般", "網管", "教學組", "高權限"]
@@ -482,8 +491,7 @@ def get_user_display_title(
 
 def hash_password(raw_pwd: str) -> str:
     clean_pwd = str(raw_pwd).replace("\u3000", "").strip()
-    salt = st.secrets["PASSWORD_SALT"]
-    return hashlib.sha256(f"{salt}{clean_pwd}".encode("utf-8")).hexdigest()
+    return hashlib.sha256(f"djsh_salt_{clean_pwd}".encode("utf-8")).hexdigest()
 
 
 def parse_device_summary(ua: str) -> str:
@@ -1103,6 +1111,7 @@ def clear_auth_session():
         "auth_user", "auth_name", "auth_title", "auth_role", "preview_role",
         "swap_teacher_a", "q_teacher", "last_activity_ts",
         "active_admin_page", "perm_alert",
+        "sys_cfg_alert", "login_alert_cfg_alert",
     ):
         st.session_state.pop(k, None)
 
@@ -1110,6 +1119,11 @@ def clear_auth_session():
 def _reset_preview_role():
     """將預覽視角重設回最高權限（用於按鈕 on_click，避免 widget 實例化後修改 state 報錯）"""
     st.session_state["preview_role"] = "最高權限"
+
+
+def _goto_perm_config_page():
+    """於按鈕 on_click 切換至『權限開關設定』頁面"""
+    st.session_state["active_admin_page"] = PERM_CONFIG_TAB_NAME
 
 
 # ---------- Google 試算表輔助函數 ----------
@@ -1711,6 +1725,40 @@ def load_security_alert_config() -> dict:
     except Exception:
         pass
     return cfg
+
+
+def _save_system_config_entries(updates: list):
+    """部分更新『系統設定』工作表，保留其他設定鍵，避免兩頁各自儲存時互相覆蓋"""
+    ws_cfg = get_or_create_worksheet(
+        get_gsheet_workbook(),
+        CONFIG_SHEET_NAME,
+        ["設定鍵", "設定值", "說明"],
+    )
+    entries = {}
+    try:
+        all_rows = ws_cfg.get_all_values()
+        if all_rows:
+            first_row = [c.strip() for c in all_rows[0]]
+            start_idx = 1 if "設定鍵" in first_row else 0
+            k_idx = first_row.index("設定鍵") if "設定鍵" in first_row else 0
+            v_idx = first_row.index("設定值") if "設定值" in first_row else 1
+            d_idx = first_row.index("說明") if "說明" in first_row else 2
+            for row in all_rows[start_idx:]:
+                k = row[k_idx].strip() if len(row) > k_idx else ""
+                if not k:
+                    continue
+                v = row[v_idx].strip() if len(row) > v_idx else ""
+                d = row[d_idx].strip() if len(row) > d_idx else ""
+                entries[k] = (v, d)
+    except Exception:
+        pass
+    for k, v, d in updates:
+        entries[str(k)] = (str(v), str(d))
+    rows = [["設定鍵", "設定值", "說明"]]
+    for k, (v, d) in entries.items():
+        rows.append([k, v, d])
+    ws_cfg.clear()
+    ws_cfg.append_rows(rows, value_input_option="RAW")
 
 
 def log_login_event(user_code: str, user_name: str, role: str, status: str = "成功"):
@@ -2456,6 +2504,8 @@ for k, v in {
     "fp_alert": None,
     "idle_logout_msg": None,
     "perm_alert": None,
+    "sys_cfg_alert": None,
+    "login_alert_cfg_alert": None,
     "preview_role": "最高權限",
     "active_admin_page": MAIN_HOME_PAGE,
 }.items():
@@ -5505,7 +5555,14 @@ elif active_page in allowed_admin_tabs:
             st.warning(f"讀取『{AUDIT_SHEET_NAME}』失敗：{e}")
 
     elif active_page == "⚙️ 系統功能開關":
-        st.caption("切換開關後按「儲存設定」，所有使用者將在 15 秒內同步生效。（可見階層由「最高權限」於『🛡️ 權限開關設定』調整）")
+        if st.session_state.get("sys_cfg_alert"):
+            lv, msg = st.session_state.pop("sys_cfg_alert")
+            if lv == "success":
+                st.success(msg)
+            else:
+                st.error(msg)
+
+        st.caption("切換開關後按「儲存功能開關設定」，所有使用者將在 15 秒內同步生效。（可見階層由「最高權限」於『🛡️ 權限開關設定』調整）")
         new_swap = st.toggle("啟用「調代課查詢及出單」", value=sys_flags["enable_swap"])
         new_teacher = st.toggle("啟用「各科教師課表查詢」", value=sys_flags["enable_teacher_query"])
         new_class = st.toggle("啟用「各班級課表查詢」", value=sys_flags["enable_class_query"])
@@ -5514,13 +5571,51 @@ elif active_page in allowed_admin_tabs:
             value=sys_flags.get("always_login_captcha", False),
         )
 
-        st.divider()
-        st.markdown("#### 📧 登入異常 Email 通知設定（網管／最高權限）")
+        if st.button("💾 儲存功能開關設定", type="primary", use_container_width=True, key="btn_save_sys_flags"):
+            cur_tabs = load_role_permissions()["tabs"].get(role, [])
+            if role != "最高權限" and "⚙️ 系統功能開關" not in cur_tabs:
+                st.error("❌ 您目前沒有「系統功能開關」的操作權限。")
+            else:
+                try:
+                    _save_system_config_entries([
+                        ("enable_swap", "ON" if new_swap else "OFF", "調代課查詢及出單"),
+                        ("enable_teacher_query", "ON" if new_teacher else "OFF", "各科教師課表查詢"),
+                        ("enable_class_query", "ON" if new_class else "OFF", "各班級課表查詢"),
+                        ("always_login_captcha", "ON" if new_always_captcha else "OFF", "登入頁一開始即強制顯示圖形驗證碼"),
+                    ])
+                    load_system_flags.clear()
+                    load_security_alert_config.clear()
+                    st.session_state["sys_cfg_alert"] = ("success", "✅ 系統功能開關已更新，15 秒內全體同步生效！")
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"寫入『{CONFIG_SHEET_NAME}』失敗：{e}")
+
+    elif active_page == LOGIN_ALERT_TAB_NAME:
+        if st.session_state.get("login_alert_cfg_alert"):
+            lv, msg = st.session_state.pop("login_alert_cfg_alert")
+            if lv == "success":
+                st.success(msg)
+            else:
+                st.error(msg)
+
+        open_roles = [r for r in ROLE_HIERARCHY if LOGIN_ALERT_TAB_NAME in perm_cfg["tabs"].get(r, [])]
         st.caption(
             f"當單一帳號 5 分鐘內登入錯誤達 **{LOGIN_LOCK_THRESHOLD} 次**，或同一來源 IP 錯誤達 **{LOGIN_LOCK_THRESHOLD} 次以上**時，"
             f"立即寄信通知下方設定信箱與『{ACCOUNT_SHEET_NAME}』中「網管／最高權限」帳號填寫的電子郵件。"
             f"（同 IP 持續嘗試每 {LOGIN_ALERT_COOLDOWN_SEC // 60} 分鐘最多告警一次，避免洗爆信箱）"
         )
+        if role == "最高權限":
+            rc1, rc2 = st.columns([3.2, 1.4])
+            with rc1:
+                st.caption(f"目前開放顯示此頁面的角色：**{'、'.join(open_roles)}**（其餘角色不開放且不顯示於左側欄）。")
+            with rc2:
+                st.button(
+                    "🎚️ 調整角色開關",
+                    use_container_width=True,
+                    key="btn_goto_perm_from_alert",
+                    on_click=_goto_perm_config_page,
+                )
+
         alert_cfg_cur = load_security_alert_config()
         new_alert_email_on = st.toggle(
             "啟用「帳號錯誤達 3 次／同 IP 錯誤 3 次以上」自動寄送 Email 通知",
@@ -5574,80 +5669,72 @@ port = 465
 user = "寄件帳號@djsh.tc.edu.tw"
 password = "16碼應用程式密碼(無空白)"
 sender = "寄件帳號@djsh.tc.edu.tw"
-# 可選：若留空，系統會自動抓取「系統功能開關」與「人事帳號」內填寫的信箱
+# 可選：若留空，系統會自動抓取「登入異常 Email 通知設定」與「人事帳號」內填寫的信箱
 alert_recipients = []""",
                 language="toml",
             )
 
         btn_cfg_save, btn_cfg_test = st.columns([1.4, 1.0])
         with btn_cfg_save:
-            save_cfg_clicked = st.button("💾 儲存功能開關與通知信箱設定", type="primary", use_container_width=True)
+            save_alert_clicked = st.button("💾 儲存異常通知設定", type="primary", use_container_width=True, key="btn_save_login_alert_cfg")
         with btn_cfg_test:
-            test_mail_clicked = st.button("📨 寄送測試通知信", use_container_width=True)
+            test_mail_clicked = st.button("📨 寄送測試通知信", use_container_width=True, key="btn_test_login_alert_mail")
 
-        if save_cfg_clicked:
-            valid_net, bad_net = _parse_email_list(new_netadmin_emails)
-            valid_sup, bad_sup = _parse_email_list(new_superadmin_emails)
-            if bad_net or bad_sup:
-                bad_parts = []
-                if bad_net:
-                    bad_parts.append(f"網管信箱格式有誤：{', '.join(bad_net)}")
-                if bad_sup:
-                    bad_parts.append(f"最高權限信箱格式有誤：{', '.join(bad_sup)}")
-                st.error("❌ 儲存前請修正以下 Email 格式：" + "；".join(bad_parts))
-            else:
-                try:
-                    ws_cfg = get_or_create_worksheet(
-                        get_gsheet_workbook(),
-                        CONFIG_SHEET_NAME,
-                        ["設定鍵", "設定值", "說明"],
-                    )
-                    ws_cfg.clear()
-                    ws_cfg.append_rows([
-                        ["設定鍵", "設定值", "說明"],
-                        ["enable_swap", "ON" if new_swap else "OFF", "調代課查詢及出單"],
-                        ["enable_teacher_query", "ON" if new_teacher else "OFF", "各科教師課表查詢"],
-                        ["enable_class_query", "ON" if new_class else "OFF", "各班級課表查詢"],
-                        ["always_login_captcha", "ON" if new_always_captcha else "OFF", "登入頁一開始即強制顯示圖形驗證碼"],
-                        ["enable_login_alert_email", "ON" if new_alert_email_on else "OFF", "登入錯誤達3次或同IP錯誤3次以上寄信通知"],
-                        ["alert_email_netadmin", ", ".join(valid_net), "網管人員通知信箱"],
-                        ["alert_email_superadmin", ", ".join(valid_sup), "最高權限人員通知信箱"],
-                    ])
-                    load_system_flags.clear()
-                    load_security_alert_config.clear()
-                    st.success("✅ 功能開關與通知信箱設定已更新！")
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"寫入『{CONFIG_SHEET_NAME}』失敗：{e}")
-
-        if test_mail_clicked:
-            _, bad_net_t = _parse_email_list(new_netadmin_emails)
-            _, bad_sup_t = _parse_email_list(new_superadmin_emails)
-            if bad_net_t or bad_sup_t:
-                st.error("❌ 請先修正欄位內格式不正確的 Email 再測試寄信。")
-            elif not smtp_ready:
-                st.error("❌ 尚未設定 `st.secrets['smtp']`，請先展開上方說明完成 SMTP 設定。")
-            elif not merged_preview:
-                st.warning("⚠️ 目前沒有任何可寄送的收件信箱，請先填入網管或最高權限通知信箱。")
-            else:
-                with st.spinner("正在寄送測試通知信..."):
-                    test_body = (
-                        "這是一封來自「臺中市立大甲高中課表查詢與調代課系統」的測試通知信。\n\n"
-                        f"• 測試操作者：{st.session_state.get('auth_name', '')}（{user_now}）\n"
-                        f"• 測試時間：{datetime.now(TW_TZ).strftime('%Y/%m/%d %H:%M:%S')}\n"
-                        f"• 收件人清單：{', '.join(merged_preview)}\n\n"
-                        "若您收到此信，代表登入異常自動通知功能已正常運作！"
-                    )
-                    ok_t, msg_t = _send_smtp_alert(
-                        smtp_cfg_now,
-                        merged_preview,
-                        "【課表系統資安通知】測試通知信",
-                        test_body,
-                    )
-                if ok_t:
-                    st.success(f"✅ {msg_t}（{', '.join(merged_preview)}）。請記得按左側「儲存」保留最新欄位內容。")
+        if save_alert_clicked or test_mail_clicked:
+            cur_tabs = load_role_permissions()["tabs"].get(role, [])
+            if role != "最高權限" and LOGIN_ALERT_TAB_NAME not in cur_tabs:
+                st.error("❌ 您目前沒有「登入異常 Email 通知設定」的操作權限。")
+            elif save_alert_clicked:
+                valid_net, bad_net = _parse_email_list(new_netadmin_emails)
+                valid_sup, bad_sup = _parse_email_list(new_superadmin_emails)
+                if bad_net or bad_sup:
+                    bad_parts = []
+                    if bad_net:
+                        bad_parts.append(f"網管信箱格式有誤：{', '.join(bad_net)}")
+                    if bad_sup:
+                        bad_parts.append(f"最高權限信箱格式有誤：{', '.join(bad_sup)}")
+                    st.error("❌ 儲存前請修正以下 Email 格式：" + "；".join(bad_parts))
                 else:
-                    st.error(f"❌ {msg_t}")
+                    try:
+                        _save_system_config_entries([
+                            ("enable_login_alert_email", "ON" if new_alert_email_on else "OFF", "登入錯誤達3次或同IP錯誤3次以上寄信通知"),
+                            ("alert_email_netadmin", ", ".join(valid_net), "網管人員通知信箱"),
+                            ("alert_email_superadmin", ", ".join(valid_sup), "最高權限人員通知信箱"),
+                        ])
+                        load_system_flags.clear()
+                        load_security_alert_config.clear()
+                        st.session_state["login_alert_cfg_alert"] = ("success", "✅ 登入異常 Email 通知設定已更新！")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"寫入『{CONFIG_SHEET_NAME}』失敗：{e}")
+            elif test_mail_clicked:
+                _, bad_net_t = _parse_email_list(new_netadmin_emails)
+                _, bad_sup_t = _parse_email_list(new_superadmin_emails)
+                if bad_net_t or bad_sup_t:
+                    st.error("❌ 請先修正欄位內格式不正確的 Email 再測試寄信。")
+                elif not smtp_ready:
+                    st.error("❌ 尚未設定 `st.secrets['smtp']`，請先展開上方說明完成 SMTP 設定。")
+                elif not merged_preview:
+                    st.warning("⚠️ 目前沒有任何可寄送的收件信箱，請先填入網管或最高權限通知信箱。")
+                else:
+                    with st.spinner("正在寄送測試通知信..."):
+                        test_body = (
+                            "這是一封來自「臺中市立大甲高中課表查詢與調代課系統」的測試通知信。\n\n"
+                            f"• 測試操作者：{st.session_state.get('auth_name', '')}（{user_now}）\n"
+                            f"• 測試時間：{datetime.now(TW_TZ).strftime('%Y/%m/%d %H:%M:%S')}\n"
+                            f"• 收件人清單：{', '.join(merged_preview)}\n\n"
+                            "若您收到此信，代表登入異常自動通知功能已正常運作！"
+                        )
+                        ok_t, msg_t = _send_smtp_alert(
+                            smtp_cfg_now,
+                            merged_preview,
+                            "【課表系統資安通知】測試通知信",
+                            test_body,
+                        )
+                    if ok_t:
+                        st.success(f"✅ {msg_t}（{', '.join(merged_preview)}）。請記得按左側「儲存」保留最新欄位內容。")
+                    else:
+                        st.error(f"❌ {msg_t}")
 
     elif active_page == "👥 帳號管理":
         if st.session_state.acc_alert:
@@ -5672,7 +5759,7 @@ alert_recipients = []""",
             st.info("ℹ️ 您目前未開放新增、調整或刪除帳號權限。")
         else:
             st.markdown("#### ➕ 新增帳號（密碼自動以 SHA-256 加密儲存）" if role == "最高權限" else "#### ➕ 新增帳號")
-            st.caption("填入「網管」或「最高權限」帳號的電子郵件後，登入錯誤達 3 次或同 IP 錯誤 3 次以上時將自動寄信通知（也可於『⚙️ 系統功能開關』集中設定）。")
+            st.caption("填入「網管」或「最高權限」帳號的電子郵件後，登入錯誤達 3 次或同 IP 錯誤 3 次以上時將自動寄信通知（也可於『📧 登入異常 Email 通知設定』集中設定）。")
             ac1, ac2, ac3 = st.columns([1.0, 1.0, 1.0])
             with ac1:
                 new_acc_u = st.text_input("新帳號", key="new_acc_u")
@@ -5983,10 +6070,10 @@ alert_recipients = []""",
 
             with st.expander(f"🎚️ {target_role}（Lv.{t_lv}）", expanded=True):
                 st.markdown("**① 後台功能開關**")
-                t_cols = st.columns(4)
+                t_cols = st.columns(3)
                 picked_tabs = []
                 for idx, feat in enumerate(ALL_ADMIN_FEATURES):
-                    with t_cols[idx % 4]:
+                    with t_cols[idx % 3]:
                         if st.toggle(
                             feat,
                             value=(feat in cur_tabs),
