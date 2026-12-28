@@ -5775,7 +5775,7 @@ alert_recipients = []""",
                 )
             with ac5:
                 new_acc_e = st.text_input(
-                    "電子郵件（選填，網管／最高權限收通知用）",
+                    "電子郵件",
                     placeholder="例如：admin@djsh.tc.edu.tw",
                     key="new_acc_e",
                 )
@@ -5941,7 +5941,7 @@ alert_recipients = []""",
                     ec4, ec5 = st.columns([1.6, 1.2])
                     with ec4:
                         ed_new_e = st.text_input(
-                            "電子郵件（選填，網管／最高權限收通知用）",
+                            "電子郵件",
                             value=target_cur_email,
                             placeholder="例如：admin@djsh.tc.edu.tw",
                             key=f"ed_acc_e_{target_u}",
