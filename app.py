@@ -38,6 +38,88 @@ LOG_HEADERS = [
     "起日", "迄日", "調代課明細", "來源IP", "裝置/瀏覽器資訊",
 ]
 ACCOUNT_HEADERS = ["帳號", "密碼", "姓名", "角色", "建立時間"]
+
+# ====== 權限階層設定（最高權限 > 高權限 > 教學組 > 網管 > 一般） ======
+ROLE_HIERARCHY = ["最高權限", "高權限", "教學組", "網管", "一般"]
+ROLE_LEVELS = {
+    "最高權限": 5,
+    "高權限": 4,
+    "教學組": 3,
+    "網管": 2,
+    "一般": 1,
+}
+
+ROLE_ADMIN_TABS = {
+    "最高權限": [
+        "📤 課表上傳與分析",
+        "🔐 登入紀錄",
+        "📥 下載紀錄查詢",
+        "✏️ 變更課程／授課老師",
+        "📝 課表異動紀錄",
+        "⚙️ 系統功能開關",
+        "👥 帳號管理",
+        "💬 意見回饋",
+    ],
+    "高權限": [
+        "📤 課表上傳與分析",
+        "🔐 登入紀錄",
+        "📥 下載紀錄查詢",
+        "✏️ 變更課程／授課老師",
+        "📝 課表異動紀錄",
+        "⚙️ 系統功能開關",
+        "👥 帳號管理",
+        "💬 意見回饋",
+    ],
+    "教學組": [
+        "📤 課表上傳與分析",
+        "📥 下載紀錄查詢",
+        "✏️ 變更課程／授課老師",
+        "📝 課表異動紀錄",
+        "💬 意見回饋",
+    ],
+    "網管": [
+        "🔐 登入紀錄",
+        "⚙️ 系統功能開關",
+        "👥 帳號管理",
+        "💬 意見回饋",
+    ],
+    "一般": [],
+}
+
+
+def normalize_role(raw_role: str) -> str:
+    """將舊角色名稱向下相容轉換為新版五階層名稱"""
+    r = str(raw_role or "").strip()
+    legacy_map = {
+        "最高權限": "最高權限",
+        "最高管理員": "最高權限",
+        "高權限": "高權限",
+        "教學組": "教學組",
+        "課務編輯": "教學組",
+        "人事": "教學組",
+        "網管": "網管",
+        "一般": "一般",
+        "一般老師": "一般",
+        "教師": "一般",
+    }
+    return legacy_map.get(r, "一般")
+
+
+def get_manageable_roles(operator_role: str) -> list:
+    """依操作者階層回傳允許新增或指派的角色清單"""
+    norm = normalize_role(operator_role)
+    if norm == "最高權限":
+        return ["一般", "網管", "教學組", "高權限", "最高權限"]
+    if norm == "高權限":
+        return ["一般", "網管", "教學組"]
+    if norm == "網管":
+        return ["一般"]
+    return []
+
+
+def is_sha256_hash(val: str) -> bool:
+    """檢查字串是否已為 64 碼 SHA-256 十六進位雜湊"""
+    return bool(re.fullmatch(r"[0-9a-fA-F]{64}", str(val or "").strip()))
 TEACHER_SWAP_HEADERS = [
     "時間", "職編", "教師姓名", "動作", "假別", "節數",
     "請假起日", "請假迄日", "調代課明細", "來源IP", "裝置摘要", "完整裝置資訊",
@@ -82,15 +164,14 @@ PERIOD_SHORT = {
 TW_TZ = timezone(timedelta(hours=8))
 
 
-# ---------- 彈窗深/淺色雙重強制同步（純精準 CSS，避免切換模式時文字變白） ----------
+# ---------- 彈窗固定淺色高對比樣式 ----------
 def apply_dialog_theme_force():
-    is_d = "深色" in st.session_state.get("theme_mode", "淺色")
-    dbg = "#0f172a" if is_d else "#ffffff"
-    dsurf = "#1e293b" if is_d else "#f8fafc"
-    dtxt = "#f8fafc" if is_d else "#111827"
-    dplaceholder = "#94a3b8" if is_d else "#64748b"
-    dbdr = "#475569" if is_d else "#cbd5e1"
-    scheme = "dark" if is_d else "light"
+    dbg = "#ffffff"
+    dsurf = "#f8fafc"
+    dtxt = "#111827"
+    dplaceholder = "#64748b"
+    dbdr = "#cbd5e1"
+    scheme = "light"
 
     st.markdown(
         f"""
@@ -177,7 +258,7 @@ def apply_dialog_theme_force():
             -webkit-text-fill-color: {dplaceholder} !important;
             opacity: 1 !important;
         }}
-        /* 提示框 (st.error / st.warning / st.success / st.info) 跟隨深/淺色 */
+        /* 提示框 (st.error / st.warning / st.success / st.info) 固定淺色高對比 */
         div[role="dialog"] div[data-testid="stAlert"] {{
             background-color: {dsurf} !important;
             border: 1.5px solid {dbdr} !important;
@@ -235,12 +316,13 @@ def get_greeting_by_time(name: str, now_dt: datetime = None) -> str:
     else:
         greet = "晚安"
         wish = "今天辛苦了，早點休息喔！"
-    display = f"{name} 老師" if name and name != "最高管理員" else (name or "老師")
+    display = f"{name} 老師" if name and name not in ("最高管理員", "最高權限") else (name or "老師")
     return f"{greet}，{display}！{wish}"
 
 
 def hash_password(raw_pwd: str) -> str:
-    return hashlib.sha256(f"djsh_salt_{raw_pwd.strip()}".encode("utf-8")).hexdigest()
+    clean_pwd = str(raw_pwd).replace("\u3000", "").strip()
+    return hashlib.sha256(f"djsh_salt_{clean_pwd}".encode("utf-8")).hexdigest()
 
 
 def parse_device_summary(ua: str) -> str:
@@ -489,13 +571,13 @@ def send_swap_notifications(sh, applicant_name: str, items: list, df_all: pd.Dat
         accs = load_hr_accounts()
         cur_summary = format_swap_summary(items)
         for acc in accs:
-            if str(acc.get("角色", "")).strip() == "課務編輯":
+            if normalize_role(acc.get("角色", "")) == "教學組":
                 ed_code = str(acc.get("帳號", "")).strip()
-                ed_name = str(acc.get("姓名", "")).strip() or "課務編輯"
+                ed_name = str(acc.get("姓名", "")).strip() or "教學組"
                 rows_to_add.append([
                     now_str, ed_code, ed_name, applicant_name,
                     f"共 {len(items)} 節調代課單", cur_summary[:120],
-                    "課務編輯備查", "已通知",
+                    "教學組備查", "已通知",
                 ])
     except Exception:
         pass
@@ -734,21 +816,13 @@ def load_system_flags():
         "enable_swap": True,
         "enable_teacher_query": True,
         "enable_class_query": True,
-        "allow_theme_switch": False,
-        "default_theme": "☀️ 淺色模式",
     }
     try:
         ws = get_gsheet_workbook().worksheet(CONFIG_SHEET_NAME)
         for r in ws.get_all_records():
             k = str(r.get("設定鍵", "")).strip()
-            raw_v = str(r.get("設定值", "")).strip()
-            v = raw_v.upper()
-            if k == "default_theme":
-                if "深色" in raw_v or v == "DARK":
-                    defaults["default_theme"] = "🌙 深色模式"
-                else:
-                    defaults["default_theme"] = "☀️ 淺色模式"
-            elif k in defaults:
+            v = str(r.get("設定值", "")).strip().upper()
+            if k in defaults:
                 defaults[k] = (v == "ON")
     except Exception:
         pass
@@ -842,34 +916,140 @@ def load_hr_accounts():
 
 
 def upsert_user_password(
-    user_code: str, new_raw_pwd: str, user_name: str = "", default_role: str = "教師"
+    user_code: str, new_raw_pwd: str, user_name: str = "", default_role: str = "一般"
 ):
     sh = get_gsheet_workbook()
     ws_acc = get_or_create_worksheet(sh, ACCOUNT_SHEET_NAME, ACCOUNT_HEADERS)
     all_rows = ws_acc.get_all_values()
     target_u = user_code.strip()
-    plain_pwd = new_raw_pwd.replace("\u3000", "").strip()
-    if not plain_pwd:
+    clean_pwd = new_raw_pwd.replace("\u3000", "").strip()
+    if not clean_pwd:
         raise ValueError("新密碼不可為空")
+
+    # 一律使用 SHA-256 加密儲存
+    hashed_pwd = hash_password(clean_pwd)
+    norm_role = normalize_role(default_role)
     now_str = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M")
 
-    start_row_idx = 0
-    if all_rows and "帳號" in [c.strip() for c in all_rows[0]]:
+    has_header = bool(all_rows and "帳號" in [c.strip() for c in all_rows[0]])
+    if has_header:
+        headers = [c.strip() for c in all_rows[0]]
+        acc_idx = headers.index("帳號") if "帳號" in headers else 0
+        pwd_idx = headers.index("密碼") if "密碼" in headers else 1
+        name_idx = headers.index("姓名") if "姓名" in headers else 2
         start_row_idx = 1
+    else:
+        acc_idx, pwd_idx, name_idx = 0, 1, 2
+        start_row_idx = 0
 
     for i in range(start_row_idx, len(all_rows)):
         row = all_rows[i]
-        if row and row[0].strip().lower() == target_u.lower():
-            ws_acc.update_cell(i + 1, 2, plain_pwd)
-            if user_name.strip() and (len(row) < 3 or not row[2].strip()):
-                ws_acc.update_cell(i + 1, 3, user_name.strip())
+        if len(row) > acc_idx and row[acc_idx].strip().lower() == target_u.lower():
+            ws_acc.update_cell(i + 1, pwd_idx + 1, hashed_pwd)
+            if user_name.strip() and (len(row) <= name_idx or not row[name_idx].strip()):
+                ws_acc.update_cell(i + 1, name_idx + 1, user_name.strip())
             load_hr_accounts.clear()
             return "updated"
 
-    ws_acc.append_row([target_u, plain_pwd, user_name.strip(), default_role, now_str])
+    ws_acc.append_row([target_u, hashed_pwd, user_name.strip(), norm_role, now_str])
     load_hr_accounts.clear()
     return "inserted"
 
+
+def create_new_account(
+    user_code: str, raw_pwd: str, user_name: str = "", role: str = "一般"
+):
+    """新增帳號並強制以 SHA-256 加密密碼（防重複帳號）"""
+    target_u = user_code.strip()
+    clean_pwd = raw_pwd.replace("\u3000", "").strip()
+    clean_name = user_name.strip()
+    norm_role = normalize_role(role)
+
+    if not target_u or not clean_pwd:
+        raise ValueError("帳號與密碼皆不可為空")
+    if len(clean_pwd) < 4:
+        raise ValueError("密碼長度至少需 4 個字元")
+
+    sh = get_gsheet_workbook()
+    ws_acc = get_or_create_worksheet(sh, ACCOUNT_SHEET_NAME, ACCOUNT_HEADERS)
+    all_rows = ws_acc.get_all_values()
+
+    has_header = bool(all_rows and "帳號" in [c.strip() for c in all_rows[0]])
+    if has_header:
+        headers = [c.strip() for c in all_rows[0]]
+        acc_idx = headers.index("帳號") if "帳號" in headers else 0
+        start_row_idx = 1
+    else:
+        acc_idx = 0
+        start_row_idx = 0
+
+    for row in all_rows[start_row_idx:]:
+        if len(row) > acc_idx and row[acc_idx].strip().lower() == target_u.lower():
+            raise ValueError(f"帳號「{target_u}」已存在，請改用其他帳號或直接登入")
+
+    hashed_pwd = hash_password(clean_pwd)
+    now_str = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M")
+    ws_acc.append_row([target_u, hashed_pwd, clean_name, norm_role, now_str])
+    load_hr_accounts.clear()
+
+
+def update_account_role(user_code: str, new_role: str) -> bool:
+    """更新指定帳號的權限階層"""
+    sh = get_gsheet_workbook()
+    ws_acc = get_or_create_worksheet(sh, ACCOUNT_SHEET_NAME, ACCOUNT_HEADERS)
+    all_rows = ws_acc.get_all_values()
+    if not all_rows:
+        return False
+
+    has_header = "帳號" in [c.strip() for c in all_rows[0]]
+    if has_header:
+        headers = [c.strip() for c in all_rows[0]]
+        acc_idx = headers.index("帳號") if "帳號" in headers else 0
+        role_idx = headers.index("角色") if "角色" in headers else 3
+        start_row_idx = 1
+    else:
+        acc_idx, role_idx = 0, 3
+        start_row_idx = 0
+
+    norm_role = normalize_role(new_role)
+    for i in range(start_row_idx, len(all_rows)):
+        row = all_rows[i]
+        if len(row) > acc_idx and row[acc_idx].strip().lower() == user_code.strip().lower():
+            ws_acc.update_cell(i + 1, role_idx + 1, norm_role)
+            load_hr_accounts.clear()
+            return True
+    return False
+
+
+def migrate_plaintext_passwords_to_sha256() -> int:
+    """將人事帳號工作表中尚未加密的舊明碼批次轉換為 SHA-256"""
+    sh = get_gsheet_workbook()
+    ws_acc = get_or_create_worksheet(sh, ACCOUNT_SHEET_NAME, ACCOUNT_HEADERS)
+    all_rows = ws_acc.get_all_values()
+    if not all_rows:
+        return 0
+
+    has_header = "帳號" in [c.strip() for c in all_rows[0]]
+    if has_header:
+        headers = [c.strip() for c in all_rows[0]]
+        acc_idx = headers.index("帳號") if "帳號" in headers else 0
+        pwd_idx = headers.index("密碼") if "密碼" in headers else 1
+        start_row_idx = 1
+    else:
+        acc_idx, pwd_idx = 0, 1
+        start_row_idx = 0
+
+    converted = 0
+    for i in range(start_row_idx, len(all_rows)):
+        row = all_rows[i]
+        if len(row) > max(acc_idx, pwd_idx) and row[acc_idx].strip() and row[pwd_idx].strip():
+            raw_p = row[pwd_idx].strip()
+            if not is_sha256_hash(raw_p):
+                ws_acc.update_cell(i + 1, pwd_idx + 1, hash_password(raw_p))
+                converted += 1
+    if converted > 0:
+        load_hr_accounts.clear()
+    return converted
 
 @st.cache_data(ttl=15)
 def load_audit_logs():
@@ -1028,26 +1208,9 @@ if st.session_state.get("auth_user"):
     else:
         st.session_state.last_activity_ts = now_ts
 
-# ---------- 側邊欄：主題切換 + 字體自訂 + 登入 + 個人調代課紀錄 ----------
+# ---------- 側邊欄：字體顯示設定 + 個人資訊／紀錄 ----------
 with st.sidebar:
     st.header("🎨 顯示設定")
-    _allow_theme = sys_flags.get("allow_theme_switch", False)
-    _default_theme = sys_flags.get("default_theme", "☀️ 淺色模式")
-    if _allow_theme:
-        if "theme_mode" not in st.session_state:
-            st.session_state["theme_mode"] = _default_theme
-        theme_mode = st.radio(
-            "介面主題",
-            ["☀️ 淺色模式", "🌙 深色模式"],
-            horizontal=True,
-            key="theme_mode",
-        )
-    else:
-        theme_mode = _default_theme
-        st.session_state["theme_mode"] = _default_theme
-        st.caption(f"🔒 目前主題：**{_default_theme}**")
-    is_dark = "深色" in theme_mode
-
     font_choice = st.selectbox(
         "網頁字型",
         ["系統預設黑體", "微軟正黑體", "標楷體", "新細明體"],
@@ -1061,149 +1224,44 @@ with st.sidebar:
     )
 
     st.divider()
-    with st.expander("🔐 登入（老師職編／管理後台）", expanded=True):
-        if st.session_state.idle_logout_msg:
-            st.warning(st.session_state.idle_logout_msg)
-            st.session_state.idle_logout_msg = None
-
-        if st.session_state.pwd_alert:
-            lv, msg = st.session_state.pwd_alert
-            if lv == "success":
-                st.success(msg)
-            else:
-                st.error(msg)
-            st.session_state.pwd_alert = None
-
-        if not st.session_state.get("auth_user"):
-            with st.form("login_form", clear_on_submit=False):
-                in_user = st.text_input("帳號（老師請輸入職編／教師代碼）", key="login_user")
-                in_pwd = st.text_input("密碼（預設與職編相同）", type="password", key="login_pwd")
-                login_submitted = st.form_submit_button("登入", use_container_width=True)
-            if login_submitted:
-                u = in_user.strip()
-                p = in_pwd.strip()
-                if not u:
-                    st.warning("請輸入帳號。")
+    if not st.session_state.get("auth_user"):
+        st.info("🔐 請於畫面中央登入或新增帳號。")
+    else:
+        with st.expander("👤 帳號資訊與個人紀錄", expanded=True):
+            if st.session_state.pwd_alert:
+                lv, msg = st.session_state.pwd_alert
+                if lv == "success":
+                    st.success(msg)
                 else:
-                    rem_sec = get_login_lock_remaining(u)
-                    if rem_sec > 0:
-                        rem_m, rem_s = divmod(rem_sec, 60)
-                        st.error(f"🔒 此帳號目前鎖定中，請等待 **{rem_m} 分 {rem_s} 秒** 後再試。")
-                    else:
-                        matched = []
-                        user_exists_in_sheet = False
-                        sheet_err = None
-                        try:
-                            accs = load_hr_accounts()
-                            in_hash = hash_password(p)
-                            for r in accs:
-                                if str(r.get("帳號", "")).strip().lower() == u.lower():
-                                    user_exists_in_sheet = True
-                                    stored_p = str(r.get("密碼", "")).strip()
-                                    if stored_p in (p, in_hash):
-                                        matched.append(r)
-                        except Exception as e:
-                            sheet_err = str(e)
+                    st.error(msg)
+                st.session_state.pwd_alert = None
 
-                        if sheet_err:
-                            st.error(f"讀取『{ACCOUNT_SHEET_NAME}』失敗：{sheet_err}")
-                        elif matched:
-                            clear_login_failure(u)
-                            st.session_state.auth_user = u
-                            acc_name = str(matched[0].get("姓名", "")).strip()
-                            if not acc_name and "教師代碼" in df_total.columns:
-                                t_sub = df_total[df_total["教師代碼"].str.strip().str.lower() == u.lower()]
-                                if len(t_sub) > 0:
-                                    acc_name = str(t_sub.iloc[0]["教師姓名"]).strip()
-                            st.session_state.auth_name = acc_name
-                            st.session_state.auth_role = str(
-                                matched[0].get("角色", "人事")
-                            ).strip() or "人事"
-                            st.session_state.last_activity_ts = datetime.now(TW_TZ).timestamp()
-                            st.session_state.login_greeting = get_greeting_by_time(acc_name or u)
-                            log_login_event(u, acc_name or u, st.session_state.auth_role, "成功")
-                            if acc_name:
-                                st.session_state["swap_dept_a"] = "全部科別"
-                                st.session_state["swap_teacher_a"] = acc_name
-                                st.session_state["q_dept"] = "全部科別"
-                                st.session_state["q_teacher"] = acc_name
-                            st.rerun()
-                        elif user_exists_in_sheet:
-                            hint = record_login_failure(u)
-                            log_login_event(u, "", "未知", "失敗(密碼不符)")
-                            st.error(f"找到帳號「{u}」，但密碼不符。{hint}")
-                        elif "教師代碼" in df_total.columns:
-                            t_match = df_total[df_total["教師代碼"].str.strip().str.lower() == u.lower()]
-                            if len(t_match) > 0 and p == u:
-                                clear_login_failure(u)
-                                t_name = str(t_match.iloc[0]["教師姓名"]).strip()
-                                st.session_state.auth_user = u
-                                st.session_state.auth_name = t_name
-                                st.session_state.auth_role = "教師"
-                                st.session_state.last_activity_ts = datetime.now(TW_TZ).timestamp()
-                                st.session_state.login_greeting = get_greeting_by_time(t_name)
-                                log_login_event(u, t_name, "教師", "成功")
-                                st.session_state["swap_dept_a"] = "全部科別"
-                                st.session_state["swap_teacher_a"] = t_name
-                                st.session_state["q_dept"] = "全部科別"
-                                st.session_state["q_teacher"] = t_name
-                                st.rerun()
-                            elif len(t_match) > 0:
-                                hint = record_login_failure(u)
-                                log_login_event(u, str(t_match.iloc[0]["教師姓名"]).strip(), "教師", "失敗(密碼錯誤)")
-                                st.error(f"教師密碼錯誤（預設密碼與職編相同）。{hint}")
-                            else:
-                                hint = record_login_failure(u)
-                                st.error(f"查無帳號「{u}」。{hint}")
-                        else:
-                            hint = record_login_failure(u)
-                            st.error(f"帳號或密碼錯誤。{hint}")
-
-            with st.popover("❓ 忘記密碼"):
-                st.caption("請輸入您的「職編」與「姓名」驗證，驗證成功將重設密碼為預設值（與職編相同）。")
-                fp_code = st.text_input("職編（教師代碼）", key="fp_code")
-                fp_name = st.text_input("教師姓名", key="fp_name")
-                if st.button("🔄 重設為預設密碼", key="fp_btn", use_container_width=True):
-                    c_val, n_val = fp_code.strip(), fp_name.strip()
-                    if not c_val or not n_val:
-                        st.warning("請填寫職編與姓名。")
-                    elif "教師代碼" in df_total.columns:
-                        check = df_total[
-                            (df_total["教師代碼"].str.strip().str.lower() == c_val.lower())
-                            & (df_total["教師姓名"].str.strip() == n_val)
-                        ]
-                        if len(check) > 0:
-                            try:
-                                upsert_user_password(c_val, c_val, n_val, "教師")
-                                clear_login_failure(c_val)
-                                st.success("✅ 已將密碼重設為您的職編！請重新登入。")
-                            except Exception as e:
-                                st.error(f"重設失敗：{e}")
-                        else:
-                            st.error("職編與姓名不符，請確認後再試。")
-        else:
             disp_user = st.session_state.auth_user
             disp_name = st.session_state.get("auth_name", "").strip()
-            disp_role = st.session_state.get("auth_role", "")
-            if disp_role == "教師" and disp_name:
-                st.success(f"已登入：**{disp_name}**（職編：{disp_user}｜{disp_role}）")
+            disp_role = normalize_role(st.session_state.get("auth_role", "一般"))
+            st.session_state.auth_role = disp_role
+
+            if disp_role == "一般" and disp_name:
+                st.success(f"已登入：**{disp_name}**（職編：{disp_user}｜階層：{disp_role}）")
             elif disp_name:
-                st.success(f"已登入：**{disp_name}**（{disp_user}｜{disp_role}）")
+                st.success(f"已登入：**{disp_name}**（{disp_user}｜階層：{disp_role}）")
             else:
-                st.success(f"已登入：**{disp_user}**（{disp_role}）")
+                st.success(f"已登入：**{disp_user}**（階層：{disp_role}）")
             st.caption(get_greeting_by_time(disp_name or disp_user))
             st.caption("⏳ 閒置超過 5 分鐘將自動登出。")
 
-            with st.expander("🔑 修改密碼"):
+            with st.expander("🔑 修改密碼（SHA-256 加密）"):
                 with st.form("change_pwd_form", clear_on_submit=True):
-                    ch_p1 = st.text_input("新密碼", type="password")
+                    ch_p1 = st.text_input("新密碼（至少 4 碼）", type="password")
                     ch_p2 = st.text_input("再次輸入新密碼", type="password")
-                    pwd_submitted = st.form_submit_button("💾 儲存新密碼", use_container_width=True)
+                    pwd_submitted = st.form_submit_button("💾 儲存新密碼", type="primary", use_container_width=True)
                     if pwd_submitted:
                         clean_p1 = ch_p1.replace("\u3000", "").strip()
                         clean_p2 = ch_p2.replace("\u3000", "").strip()
                         if not clean_p1 or not clean_p2:
-                            st.error("⚠️ 新密碼與確認密碼皆不可為空（也不能只輸入空白）。")
+                            st.error("⚠️ 新密碼與確認密碼皆不可為空。")
+                        elif len(clean_p1) < 4:
+                            st.error("⚠️ 密碼長度至少需 4 個字元。")
                         elif clean_p1 != clean_p2:
                             st.error("⚠️ 兩次輸入的密碼不一致。")
                         else:
@@ -1216,7 +1274,7 @@ with st.sidebar:
                                 )
                                 st.session_state.pwd_alert = (
                                     "success",
-                                    "✅ 密碼已成功儲存！",
+                                    "✅ 密碼已透過 SHA-256 加密儲存！",
                                 )
                                 st.rerun()
                             except Exception as e:
@@ -1255,82 +1313,30 @@ FONT_CSS_MAP = {
     "新細明體": '"PMingLiU", "新細明體", serif',
 }
 
-# ---------- 動態主題配色（主畫面 + 彈跳視窗 + 側邊欄登入框全面修正對比度） ----------
-if is_dark:
-    bg_app = "#0f172a"
-    bg_sidebar = "#1e293b"
-    bg_surface = "#1e293b"
-    bg_surface_alt = "#0f172a"
-    bg_hover = "#334155"
-    text_main = "#f8fafc"
-    text_muted = "#cbd5e1"
-    border_col = "#475569"
-    tab_bg = "#1e293b"
-    tab_text = "#f1f5f9"
-    info_bg = "#1e293b"
-    info_border = "#38bdf8"
-    cart_bg = "#2b2416"
-    cart_text = "#fef3c7"
-    kpi_bg = "linear-gradient(135deg, #1e293b 0%, #0f172a 100%)"
-    btn_bg = "#1e293b"
-    btn_text = "#f8fafc"
-    dialog_bg = "#0f172a"
-    footer_warn_bg = "#33270d"
-    footer_warn_border = "#f59e0b"
-    footer_warn_text = "#fef3c7"
-    color_scheme_css = "dark"
-    alert_css = """
-    /* 深色模式：所有 st.alert 統一為深藍灰底 + 亮白字 */
-    div[data-testid="stAlert"],
-    div[data-testid="stNotification"],
-    section[data-testid="stSidebar"] div[data-testid="stAlert"] {
-        background-color: #1e293b !important;
-        border: 1.5px solid #475569 !important;
-        color: #f8fafc !important;
-    }
-    div[data-testid="stAlert"] p,
-    div[data-testid="stAlert"] li,
-    div[data-testid="stAlert"] span,
-    div[data-testid="stAlert"] strong,
-    div[data-testid="stAlert"] b,
-    div[data-testid="stAlert"] div,
-    section[data-testid="stSidebar"] div[data-testid="stAlert"] p,
-    section[data-testid="stSidebar"] div[data-testid="stAlert"] span,
-    section[data-testid="stSidebar"] div[data-testid="stAlert"] strong,
-    section[data-testid="stSidebar"] div[data-testid="stAlert"] b,
-    section[data-testid="stSidebar"] div[data-testid="stAlert"] div {
-        color: #f8fafc !important;
-        -webkit-text-fill-color: #f8fafc !important;
-    }
-    div[data-testid="stAlert"] code {
-        background-color: #0f172a !important;
-        color: #38bdf8 !important;
-    }
-    """
-else:
-    bg_app = "#f8fafc"
-    bg_sidebar = "#f1f5f9"
-    bg_surface = "#ffffff"
-    bg_surface_alt = "#fafbfc"
-    bg_hover = "#e2e8f0"
-    text_main = "#111827"
-    text_muted = "#374151"
-    border_col = "#cbd5e1"
-    tab_bg = "#f0f4f8"
-    tab_text = "#111827"
-    info_bg = "#f0f7ff"
-    info_border = "#0969da"
-    cart_bg = "#fff8e1"
-    cart_text = "#111827"
-    kpi_bg = "linear-gradient(135deg, #ffffff 0%, #f0f7ff 100%)"
-    btn_bg = "#ffffff"
-    btn_text = "#111827"
-    dialog_bg = "#ffffff"
-    footer_warn_bg = "#fff8c5"
-    footer_warn_border = "#bf8700"
-    footer_warn_text = "#7d4e00"
-    color_scheme_css = "light"
-    alert_css = """
+# ---------- 固定淺色配色 ----------
+bg_app = "#f8fafc"
+bg_sidebar = "#f1f5f9"
+bg_surface = "#ffffff"
+bg_surface_alt = "#fafbfc"
+bg_hover = "#e2e8f0"
+text_main = "#111827"
+text_muted = "#374151"
+border_col = "#cbd5e1"
+tab_bg = "#f0f4f8"
+tab_text = "#111827"
+info_bg = "#f0f7ff"
+info_border = "#0969da"
+cart_bg = "#fff8e1"
+cart_text = "#111827"
+kpi_bg = "linear-gradient(135deg, #ffffff 0%, #f0f7ff 100%)"
+btn_bg = "#ffffff"
+btn_text = "#111827"
+dialog_bg = "#ffffff"
+footer_warn_bg = "#fff8c5"
+footer_warn_border = "#bf8700"
+footer_warn_text = "#7d4e00"
+color_scheme_css = "light"
+alert_css = """
     div[data-testid="stAlert"] p,
     div[data-testid="stAlert"] li,
     div[data-testid="stAlert"] span,
@@ -1359,7 +1365,7 @@ st.markdown(
         font-size: {font_size}px !important;
     }}
 
-    /* ===== 2. 彈跳視窗 (st.dialog) 全層級強制深/淺色 ===== */
+    /* ===== 2. 彈跳視窗 (st.dialog) 全層級固定淺色 ===== */
     div[role="dialog"],
     div[role="dialog"] > div,
     div[role="dialog"] > div > div,
@@ -1524,24 +1530,26 @@ st.markdown(
     /* ===== 6. 按鈕與檔案上傳框 ===== */
     button[data-testid="baseButton-secondary"],
     button[kind="secondary"],
-    div[data-testid="stFormSubmitButton"] button {{
+    div[data-testid="stFormSubmitButton"] button:not([kind="primary"]) {{
         background-color: {btn_bg} !important;
         color: {btn_text} !important;
         border: 1px solid {border_col} !important;
     }}
     button[data-testid="baseButton-secondary"] *,
     button[kind="secondary"] *,
-    div[data-testid="stFormSubmitButton"] button * {{
+    div[data-testid="stFormSubmitButton"] button:not([kind="primary"]) * {{
         color: {btn_text} !important;
     }}
     button[data-testid="baseButton-primary"],
-    button[kind="primary"] {{
+    button[kind="primary"],
+    div[data-testid="stFormSubmitButton"] button[kind="primary"] {{
         background-color: #0969da !important;
         border-color: #0969da !important;
         color: #ffffff !important;
     }}
     button[data-testid="baseButton-primary"] *,
-    button[kind="primary"] * {{
+    button[kind="primary"] *,
+    div[data-testid="stFormSubmitButton"] button[kind="primary"] * {{
         color: #ffffff !important;
     }}
     div[data-testid="stFileUploaderDropzone"] {{
@@ -2380,21 +2388,206 @@ components.html(
     height=78,
 )
 
-# ==================== 未登入阻擋 ====================
+# ==================== 未登入阻擋（畫面中央登入／新增帳號介面） ====================
 if not st.session_state.get("auth_user"):
     st.markdown(
-        """
-        <div class="login-gate-card">
-            <h2>🔒 請先登入系統</h2>
-            <p>
-                為了保護全校師生課表與調代課資料安全，<br>
-                請先從<b>左側欄位「🔐 登入（老師職編／管理後台）」</b>輸入帳號密碼登入後，<br>
-                即可使用「調代課查詢及出單」、「各科教師課表查詢」與「各班級課表查詢」等功能。
-            </p>
-        </div>
+        f"""
+        <style>
+        .center-auth-header {{
+            background: {bg_surface};
+            border: 1.5px solid {border_col};
+            border-top: 5px solid #0969da;
+            border-radius: 14px;
+            padding: 22px 24px 16px 24px;
+            margin-top: 12px;
+            margin-bottom: 14px;
+            text-align: center;
+            box-shadow: 0 6px 20px rgba(0, 0, 0, 0.08);
+        }}
+        .center-auth-header h2 {{
+            margin: 0 0 6px 0;
+            color: {text_main} !important;
+        }}
+        .center-auth-header p {{
+            margin: 0;
+            color: {text_muted} !important;
+            font-size: 0.96em;
+        }}
+        </style>
         """,
         unsafe_allow_html=True,
     )
+
+    _, center_col, _ = st.columns([1, 2, 1])
+    with center_col:
+        st.markdown(
+            """
+            <div class="center-auth-header">
+                <h2>🔐 課表查詢與調代課系統登入</h2>
+                <p>請登入帳號使用系統，或切換至「新增帳號」建立一般教師帳號（密碼全面採用 SHA-256 加密）</p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        if st.session_state.idle_logout_msg:
+            st.warning(st.session_state.idle_logout_msg)
+            st.session_state.idle_logout_msg = None
+
+        auth_tab_login, auth_tab_reg = st.tabs(["🔑 帳號登入", "➕ 新增帳號（註冊）"])
+
+        # ---------- 分頁 A：帳號登入 ----------
+        with auth_tab_login:
+            with st.form("center_login_form", clear_on_submit=False):
+                in_user = st.text_input("帳號（老師請輸入職編／教師代碼）", key="center_login_user")
+                in_pwd = st.text_input("密碼（老師首次登入預設與職編相同）", type="password", key="center_login_pwd")
+                login_submitted = st.form_submit_button("🚀 登入系統", type="primary", use_container_width=True)
+
+            if login_submitted:
+                u = in_user.strip()
+                p = in_pwd.replace("\u3000", "").strip()
+                if not u or not p:
+                    st.warning("請輸入帳號與密碼。")
+                else:
+                    rem_sec = get_login_lock_remaining(u)
+                    if rem_sec > 0:
+                        rem_m, rem_s = divmod(rem_sec, 60)
+                        st.error(f"🔒 此帳號目前鎖定中，請等待 **{rem_m} 分 {rem_s} 秒** 後再試。")
+                    else:
+                        matched = []
+                        matched_is_plaintext = False
+                        user_exists_in_sheet = False
+                        sheet_err = None
+                        try:
+                            accs = load_hr_accounts()
+                            in_hash = hash_password(p)
+                            for r in accs:
+                                if str(r.get("帳號", "")).strip().lower() == u.lower():
+                                    user_exists_in_sheet = True
+                                    stored_p = str(r.get("密碼", "")).strip()
+                                    if is_sha256_hash(stored_p) and stored_p.lower() == in_hash.lower():
+                                        matched.append(r)
+                                    elif (not is_sha256_hash(stored_p)) and stored_p == p:
+                                        matched.append(r)
+                                        matched_is_plaintext = True
+                        except Exception as e:
+                            sheet_err = str(e)
+
+                        if sheet_err:
+                            st.error(f"讀取『{ACCOUNT_SHEET_NAME}』失敗：{sheet_err}")
+                        elif matched:
+                            clear_login_failure(u)
+                            acc_name = str(matched[0].get("姓名", "")).strip()
+                            if not acc_name and "教師代碼" in df_total.columns:
+                                t_sub = df_total[df_total["教師代碼"].str.strip().str.lower() == u.lower()]
+                                if len(t_sub) > 0:
+                                    acc_name = str(t_sub.iloc[0]["教師姓名"]).strip()
+
+                            norm_role = normalize_role(matched[0].get("角色", "一般"))
+
+                            # 若舊資料仍為明碼，登入成功後自動升級為 SHA-256 加密儲存
+                            if matched_is_plaintext:
+                                try:
+                                    upsert_user_password(u, p, user_name=acc_name, default_role=norm_role)
+                                except Exception:
+                                    pass
+
+                            st.session_state.auth_user = u
+                            st.session_state.auth_name = acc_name
+                            st.session_state.auth_role = norm_role
+                            st.session_state.last_activity_ts = datetime.now(TW_TZ).timestamp()
+                            st.session_state.login_greeting = get_greeting_by_time(acc_name or u)
+                            log_login_event(u, acc_name or u, norm_role, "成功")
+                            if acc_name:
+                                st.session_state["swap_dept_a"] = "全部科別"
+                                st.session_state["swap_teacher_a"] = acc_name
+                                st.session_state["q_dept"] = "全部科別"
+                                st.session_state["q_teacher"] = acc_name
+                            st.rerun()
+                        elif user_exists_in_sheet:
+                            hint = record_login_failure(u)
+                            log_login_event(u, "", "未知", "失敗(密碼不符)")
+                            st.error(f"找到帳號「{u}」，但密碼不符。{hint}")
+                        elif "教師代碼" in df_total.columns:
+                            t_match = df_total[df_total["教師代碼"].str.strip().str.lower() == u.lower()]
+                            if len(t_match) > 0 and p == u:
+                                clear_login_failure(u)
+                                t_name = str(t_match.iloc[0]["教師姓名"]).strip()
+                                st.session_state.auth_user = u
+                                st.session_state.auth_name = t_name
+                                st.session_state.auth_role = "一般"
+                                st.session_state.last_activity_ts = datetime.now(TW_TZ).timestamp()
+                                st.session_state.login_greeting = get_greeting_by_time(t_name)
+                                log_login_event(u, t_name, "一般", "成功")
+                                st.session_state["swap_dept_a"] = "全部科別"
+                                st.session_state["swap_teacher_a"] = t_name
+                                st.session_state["q_dept"] = "全部科別"
+                                st.session_state["q_teacher"] = t_name
+                                st.rerun()
+                            elif len(t_match) > 0:
+                                hint = record_login_failure(u)
+                                log_login_event(u, str(t_match.iloc[0]["教師姓名"]).strip(), "一般", "失敗(密碼錯誤)")
+                                st.error(f"教師密碼錯誤（預設密碼與職編相同）。{hint}")
+                            else:
+                                hint = record_login_failure(u)
+                                st.error(f"查無帳號「{u}」。{hint}")
+                        else:
+                            hint = record_login_failure(u)
+                            st.error(f"帳號或密碼錯誤。{hint}")
+
+            with st.expander("❓ 忘記密碼（重設為職編並以 SHA-256 加密）"):
+                st.caption("請輸入您的「職編」與「姓名」驗證，驗證成功將重設密碼為預設值（與職編相同）。")
+                fp_code = st.text_input("職編（教師代碼）", key="center_fp_code")
+                fp_name = st.text_input("教師姓名", key="center_fp_name")
+                if st.button("🔄 重設為預設密碼", key="center_fp_btn", use_container_width=True):
+                    c_val, n_val = fp_code.strip(), fp_name.strip()
+                    if not c_val or not n_val:
+                        st.warning("請填寫職編與姓名。")
+                    elif "教師代碼" in df_total.columns:
+                        check = df_total[
+                            (df_total["教師代碼"].str.strip().str.lower() == c_val.lower())
+                            & (df_total["教師姓名"].str.strip() == n_val)
+                        ]
+                        if len(check) > 0:
+                            try:
+                                upsert_user_password(c_val, c_val, n_val, "一般")
+                                clear_login_failure(c_val)
+                                st.success("✅ 已重設為預設密碼（職編）並完成 SHA-256 加密，請重新登入。")
+                            except Exception as e:
+                                st.error(f"重設失敗：{e}")
+                        else:
+                            st.error("職編與姓名不符，請確認後再試。")
+                    else:
+                        st.error("目前課表資料未包含「教師代碼」欄位，請聯絡管理員重設密碼。")
+
+        # ---------- 分頁 B：新增帳號（自行註冊預設為「一般」） ----------
+        with auth_tab_reg:
+            st.caption("📌 新增帳號預設權限階層為「**一般**」，密碼將以 **SHA-256** 加密寫入資料庫。如需設定教學組、網管或更高權限，請由管理員於後台調整。")
+            with st.form("center_register_form", clear_on_submit=True):
+                reg_u = st.text_input("新帳號（建議輸入職編／教師代碼）", key="reg_u")
+                reg_n = st.text_input("真實姓名", key="reg_n")
+                reg_p1 = st.text_input("設定密碼（至少 4 碼）", type="password", key="reg_p1")
+                reg_p2 = st.text_input("再次確認密碼", type="password", key="reg_p2")
+                reg_submitted = st.form_submit_button("➕ 建立帳號", type="primary", use_container_width=True)
+
+            if reg_submitted:
+                u_val = reg_u.strip()
+                n_val = reg_n.strip()
+                p1_val = reg_p1.replace("\u3000", "").strip()
+                p2_val = reg_p2.replace("\u3000", "").strip()
+                if not u_val or not n_val or not p1_val:
+                    st.warning("⚠️ 請完整填寫帳號、姓名與密碼。")
+                elif len(p1_val) < 4:
+                    st.warning("⚠️ 密碼長度至少需 4 個字元。")
+                elif p1_val != p2_val:
+                    st.error("❌ 兩次輸入的密碼不一致，請重新確認。")
+                else:
+                    try:
+                        create_new_account(u_val, p1_val, user_name=n_val, role="一般")
+                        st.success(f"✅ 帳號「{u_val}」（{n_val}｜階層：一般）建立成功！密碼已採用 SHA-256 加密，請切換至「帳號登入」登入系統。")
+                    except Exception as e:
+                        st.error(f"❌ 建立帳號失敗：{e}")
+
     st.markdown(
         """
         <div class='footer-warning'>
@@ -2567,7 +2760,7 @@ def show_swap_dialog(df_all, teacher_a, orig_row, orig_date, tgt_week_date):
             f"⛔ 注意：原課程（星期三 {orig_period}）屬於**禮拜三下午第 6、7 節禁調時段**，如仍需調整請使用下方「強行調課」按鈕。"
         )
 
-    _dlg_txt_c = "#f8fafc" if "深色" in st.session_state.get("theme_mode", "淺色") else "#111827"
+    _dlg_txt_c = "#111827"
     st.markdown(
         f"<div style='color:{_dlg_txt_c} !important; -webkit-text-fill-color:{_dlg_txt_c} !important; font-size:1.15em; font-weight:700; margin-bottom:8px;'>"
         f"班級：<b style='color:{_dlg_txt_c} !important; -webkit-text-fill-color:{_dlg_txt_c} !important;'>{html.escape(orig_class)}</b>　｜　"
@@ -2917,7 +3110,7 @@ def show_download_confirm_dialog(
     leave_type: str, leave_start: date, leave_end: date, items: list,
 ):
     apply_dialog_theme_force()
-    st.markdown("下載 Word 調代課單時，**是否要同時傳送通知給被調課老師與課務編輯？**")
+    st.markdown("下載 Word 調代課單時，**是否要同時傳送通知給被調課老師與教學組？**")
     c1, c2 = st.columns(2)
     with c1:
         st.download_button(
@@ -2945,9 +3138,9 @@ def show_download_confirm_dialog(
 # ---------- 登入時段問候語提示（置中浮動，2 秒後自動消失） ----------
 if st.session_state.get("login_greeting"):
     _greet_msg = html.escape(st.session_state.pop("login_greeting"))
-    _greet_bg = "#1e293b" if is_dark else "#ffffff"
-    _greet_txt = "#f8fafc" if is_dark else "#0f172a"
-    _greet_bdr = "#38bdf8" if is_dark else "#0969da"
+    _greet_bg = "#ffffff"
+    _greet_txt = "#0f172a"
+    _greet_bdr = "#0969da"
     st.markdown(
         f"""
         <style>
@@ -2993,7 +3186,7 @@ tab_swap, tab_teacher, tab_class = st.tabs([
 # ==================== 分頁 1：調代課查詢及出單 ====================
 with tab_swap:
     if not sys_flags["enable_swap"]:
-        st.warning("🚧 「調代課查詢及出單」功能目前由最高管理員暫時關閉中。")
+        st.warning("🚧 「調代課查詢及出單」功能目前由管理員暫時關閉中。")
     else:
         if st.session_state.swap_alert:
             level, msg = st.session_state.swap_alert
@@ -3271,7 +3464,7 @@ with tab_swap:
                                 leave_type, leave_start, leave_end,
                                 st.session_state.swap_cart, df_total,
                             )
-                            st.success("✅ 已儲存並通知被調課老師與課務編輯！")
+                            st.success("✅ 已儲存並通知被調課老師與教學組！")
                         except Exception as e:
                             st.error(f"儲存失敗：{e}")
                 with bc4:
@@ -3284,7 +3477,7 @@ with tab_swap:
 # ==================== 分頁 2：各科教師課表查詢 ====================
 with tab_teacher:
     if not sys_flags["enable_teacher_query"]:
-        st.warning("🚧 「各科教師課表查詢」功能目前由最高管理員暫時關閉中。")
+        st.warning("🚧 「各科教師課表查詢」功能目前由管理員暫時關閉中。")
     else:
         st.subheader("👨‍🏫 各科教師課表查詢")
         tc1, tc2 = st.columns([1, 2])
@@ -3329,7 +3522,7 @@ with tab_teacher:
 # ==================== 分頁 3：各班級課表查詢 ====================
 with tab_class:
     if not sys_flags["enable_class_query"]:
-        st.warning("🚧 「各班級課表查詢」功能目前由最高管理員暫時關閉中。")
+        st.warning("🚧 「各班級課表查詢」功能目前由管理員暫時關閉中。")
     else:
         st.subheader("🏫 各班級課表查詢")
         q_class = st.selectbox("選擇班級", class_list, index=0, key="q_class")
@@ -3447,23 +3640,26 @@ with st.expander(f"🗂️ 我的調代課紀錄與通知（{me_name}｜{me_code
         except Exception as e:
             st.warning(f"讀取『{NOTIFY_SHEET_NAME}』失敗：{e}")
 
-# ==================== 管理後台區塊（含「課表上傳與分析」） ====================
-if st.session_state.get("auth_role") != "教師":
+# ==================== 管理後台區塊（依五階層權限顯示） ====================
+role = normalize_role(st.session_state.get("auth_role", "一般"))
+st.session_state.auth_role = role
+role_level = ROLE_LEVELS.get(role, 1)
+
+if role_level >= 2:
     st.divider()
-    role = st.session_state.get("auth_role", "人事")
     user_now = st.session_state.get("auth_user", "")
 
     st.markdown(
         f"""
         <div class='adm-header-box'>
             <div class='adm-header-title'>🛠️ 管理後台控制中心</div>
-            <div class='adm-header-sub'>目前登入：{html.escape(user_now)} ｜ 權限角色：<b>{html.escape(role)}</b></div>
+            <div class='adm-header-sub'>目前登入：{html.escape(user_now)} ｜ 權限階層：<b>{html.escape(role)}（Lv.{role_level}）</b></div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    if role == "最高管理員":
+    if role_level >= 4:  # 最高權限、高權限 顯示 KPI 儀表板
         try:
             _dl_cnt = len(load_download_logs())
             _au_cnt = len(load_audit_logs())
@@ -3481,25 +3677,7 @@ if st.session_state.get("auth_role") != "教師":
         with kc4:
             st.markdown(f"<div class='kpi-card'><div class='kpi-label'>💬 意見回饋數</div><div class='kpi-val'>{_fb_cnt}</div></div>", unsafe_allow_html=True)
 
-        tab_names = [
-            "📤 課表上傳與分析",
-            "🔐 登入紀錄",
-            "📥 下載紀錄查詢",
-            "✏️ 變更課程／授課老師",
-            "📝 課表異動紀錄",
-            "⚙️ 系統功能開關",
-            "👥 帳號管理",
-            "💬 意見回饋",
-        ]
-    elif role == "課務編輯":
-        tab_names = [
-            "📤 課表上傳與分析",
-            "✏️ 變更課程／授課老師",
-            "📝 課表異動紀錄",
-        ]
-    else:
-        tab_names = ["📥 下載紀錄查詢"]
-
+    tab_names = ROLE_ADMIN_TABS.get(role, [])
     adm_tabs = st.tabs(tab_names)
     tab_map = dict(zip(tab_names, adm_tabs))
 
@@ -3751,7 +3929,7 @@ if st.session_state.get("auth_role") != "教師":
                     st.info("目前尚無任何課表異動紀錄。")
                 else:
                     df_al = pd.DataFrame(a_logs)
-                    if role == "課務編輯":
+                    if role == "教學組":
                         scope = st.radio("檢視範圍", ["只看我的異動", "查看全校異動"], horizontal=True)
                         if scope == "只看我的異動" and "操作者" in df_al.columns:
                             df_al = df_al[df_al["操作者"] == user_now]
@@ -3761,24 +3939,10 @@ if st.session_state.get("auth_role") != "教師":
 
     if "⚙️ 系統功能開關" in tab_map:
         with tab_map["⚙️ 系統功能開關"]:
-            st.caption("切換開關後按「儲存設定」，所有使用者將在 15 秒內同步生效。（僅最高管理員可見）")
+            st.caption("切換開關後按「儲存設定」，所有使用者將在 15 秒內同步生效。（僅最高權限、高權限、網管可見）")
             new_swap = st.toggle("啟用「調代課查詢及出單」", value=sys_flags["enable_swap"])
             new_teacher = st.toggle("啟用「各科教師課表查詢」", value=sys_flags["enable_teacher_query"])
             new_class = st.toggle("啟用「各班級課表查詢」", value=sys_flags["enable_class_query"])
-            st.divider()
-            st.markdown("##### 🎨 外觀主題權限（Feature Flag）")
-            new_allow_theme = st.toggle(
-                "允許一般使用者自行切換淺色／深色模式",
-                value=sys_flags.get("allow_theme_switch", False),
-            )
-            _cur_def_idx = 1 if "深色" in sys_flags.get("default_theme", "☀️ 淺色模式") else 0
-            new_default_theme = st.radio(
-                "系統預設主題（關閉使用者自行切換時，全站強制套用此主題）",
-                ["☀️ 淺色模式", "🌙 深色模式"],
-                index=_cur_def_idx,
-                horizontal=True,
-                key="cfg_default_theme",
-            )
             if st.button("💾 儲存功能開關設定", type="primary"):
                 try:
                     ws_cfg = get_or_create_worksheet(
@@ -3792,11 +3956,9 @@ if st.session_state.get("auth_role") != "教師":
                         ["enable_swap", "ON" if new_swap else "OFF", "調代課查詢及出單"],
                         ["enable_teacher_query", "ON" if new_teacher else "OFF", "各科教師課表查詢"],
                         ["enable_class_query", "ON" if new_class else "OFF", "各班級課表查詢"],
-                        ["allow_theme_switch", "ON" if new_allow_theme else "OFF", "允許使用者自行切換淺色/深色模式"],
-                        ["default_theme", "DARK" if "深色" in new_default_theme else "LIGHT", "系統預設主題(LIGHT/DARK)"],
                     ])
                     load_system_flags.clear()
-                    st.success("✅ 功能開關與主題權限已更新！")
+                    st.success("✅ 功能開關設定已更新！")
                     st.rerun()
                 except Exception as e:
                     st.error(f"寫入『{CONFIG_SHEET_NAME}』失敗：{e}")
@@ -3813,67 +3975,149 @@ if st.session_state.get("auth_role") != "教師":
                     st.error(msg)
                 st.session_state.acc_alert = None
 
-            st.markdown("#### 新增帳號（密碼將以明碼直接寫入雲端試算表）")
+            manageable_roles = get_manageable_roles(role)
+            st.markdown("#### ➕ 新增帳號（密碼自動以 SHA-256 加密儲存）")
             ac1, ac2, ac3, ac4 = st.columns([1.2, 1.2, 1.2, 1.2])
             with ac1:
                 new_acc_u = st.text_input("新帳號", key="new_acc_u")
             with ac2:
-                new_acc_p = st.text_input("密碼", type="password", key="new_acc_p")
+                new_acc_p = st.text_input("密碼（至少 4 碼）", type="password", key="new_acc_p")
             with ac3:
                 new_acc_n = st.text_input("姓名/職稱", key="new_acc_n")
             with ac4:
-                new_acc_r = st.selectbox("角色", ["人事", "課務編輯", "最高管理員", "教師"], key="new_acc_r")
+                new_acc_r = st.selectbox("權限階層", manageable_roles, key="new_acc_r")
+
             if st.button("➕ 新增帳號", type="primary"):
                 if not new_acc_u.strip() or not new_acc_p.strip():
                     st.warning("⚠️ 請填寫「帳號」與「密碼」。")
+                elif new_acc_r not in manageable_roles:
+                    st.error("❌ 您沒有權限建立該階層帳號。")
                 else:
                     try:
-                        ws_acc = get_or_create_worksheet(get_gsheet_workbook(), ACCOUNT_SHEET_NAME, ACCOUNT_HEADERS)
-                        ws_acc.append_row([
-                            new_acc_u.strip(), new_acc_p.strip(), new_acc_n.strip(),
-                            new_acc_r, now_tw.strftime("%Y/%m/%d %H:%M"),
-                        ])
-                        load_hr_accounts.clear()
+                        create_new_account(
+                            new_acc_u.strip(),
+                            new_acc_p.strip(),
+                            user_name=new_acc_n.strip(),
+                            role=new_acc_r,
+                        )
                         st.session_state.acc_alert = (
                             "success",
-                            f"✅ 已成功建立帳號：{new_acc_u.strip()}｜角色：{new_acc_r}",
+                            f"✅ 已建立帳號：{new_acc_u.strip()}｜階層：{new_acc_r}（密碼已 SHA-256 加密）",
                         )
                         st.rerun()
                     except Exception as e:
-                        st.session_state.acc_alert = ("error", f"❌ 寫入失敗：{e}")
+                        st.session_state.acc_alert = ("error", f"❌ 建立失敗：{e}")
+                        st.rerun()
+
+            if role == "最高權限":
+                st.divider()
+                if st.button("🔐 一鍵將舊明碼批次轉換為 SHA-256 加密"):
+                    try:
+                        cnt = migrate_plaintext_passwords_to_sha256()
+                        st.session_state.acc_alert = (
+                            "success",
+                            f"✅ 轉換完成！共將 {cnt} 筆舊明碼帳號升級為 SHA-256 加密。"
+                            if cnt > 0
+                            else "✅ 所有帳號皆已完成 SHA-256 加密，無需轉換。",
+                        )
+                        st.rerun()
+                    except Exception as e:
+                        st.session_state.acc_alert = ("error", f"❌ 轉換失敗：{e}")
                         st.rerun()
 
             try:
                 accs = load_hr_accounts()
                 if accs:
-                    st.markdown("#### 現有帳號清單")
-                    df_acc_show = pd.DataFrame(accs)
-                    show_cols = [c for c in ["帳號", "密碼", "姓名", "角色", "建立時間"] if c in df_acc_show.columns]
-                    st.dataframe(df_acc_show[show_cols], use_container_width=True)
+                    st.divider()
+                    st.markdown("#### 👥 現有帳號清單")
+                    display_rows = []
+                    for r in accs:
+                        u_item = str(r.get("帳號", "")).strip()
+                        p_item = str(r.get("密碼", "")).strip()
+                        n_item = str(r.get("姓名", "")).strip()
+                        r_norm = normalize_role(r.get("角色", "一般"))
+                        t_item = str(r.get("建立時間", "")).strip()
+                        display_rows.append({
+                            "帳號": u_item,
+                            "姓名": n_item,
+                            "權限階層": f"{r_norm} (Lv.{ROLE_LEVELS.get(r_norm, 1)})",
+                            "密碼加密狀態": "🔒 SHA-256 已加密" if is_sha256_hash(p_item) else "⚠️ 舊明碼",
+                            "建立時間": t_item,
+                        })
+                    st.dataframe(pd.DataFrame(display_rows), use_container_width=True)
 
-                    del_list = [str(r.get("帳號", "")).strip() for r in accs if str(r.get("帳號", "")).strip()]
-                    if del_list:
-                        dc1, dc2 = st.columns([2, 1])
-                        with dc1:
-                            del_target = st.selectbox("選擇要刪除的帳號", del_list, key="del_acc_sel")
-                        with dc2:
+                    # 僅允許調整／刪除權限低於自己（最高權限可管理除自己以外全部）
+                    editable_accs = []
+                    for r in accs:
+                        u_item = str(r.get("帳號", "")).strip()
+                        r_norm = normalize_role(r.get("角色", "一般"))
+                        if not u_item or u_item.lower() == user_now.lower():
+                            continue
+                        if role == "最高權限" or ROLE_LEVELS.get(r_norm, 1) < role_level:
+                            editable_accs.append((u_item, r_norm))
+
+                    if editable_accs:
+                        st.markdown("#### 🎚️ 調整帳號權限階層／刪除帳號")
+                        ed_labels = [f"{u_i}（目前：{r_i}）" for u_i, r_i in editable_accs]
+                        mc1, mc2, mc3 = st.columns([2, 1.4, 1.2])
+                        with mc1:
+                            pick_acc_idx = st.selectbox(
+                                "選擇目標帳號",
+                                range(len(editable_accs)),
+                                format_func=lambda i: ed_labels[i],
+                                key="mgr_target_acc",
+                            )
+                            target_u, target_cur_role = editable_accs[pick_acc_idx]
+                        with mc2:
+                            target_new_role = st.selectbox(
+                                "變更為階層",
+                                manageable_roles,
+                                key="mgr_new_role",
+                            )
+                        with mc3:
                             st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
-                            if st.button("🗑️ 刪除此帳號", use_container_width=True):
-                                ws_acc = get_gsheet_workbook().worksheet(ACCOUNT_SHEET_NAME)
-                                all_rows = ws_acc.get_all_values()
-                                deleted = False
-                                for r_i, row in enumerate(all_rows[1:], start=2):
-                                    if row and row[0].strip() == del_target:
-                                        ws_acc.delete_rows(r_i)
-                                        deleted = True
-                                        break
-                                load_hr_accounts.clear()
-                                st.session_state.acc_alert = (
-                                    ("success", f"🗑️ 已成功刪除帳號：{del_target}")
-                                    if deleted
-                                    else ("warning", f"⚠️ 找不到帳號：{del_target}")
-                                )
+                            if st.button("💾 更新階層", use_container_width=True):
+                                if (
+                                    target_u.lower() == user_now.lower()
+                                    or target_new_role not in manageable_roles
+                                    or (role != "最高權限" and ROLE_LEVELS.get(target_cur_role, 1) >= role_level)
+                                ):
+                                    st.session_state.acc_alert = ("error", "❌ 無權限調整此帳號。")
+                                elif update_account_role(target_u, target_new_role):
+                                    st.session_state.acc_alert = (
+                                        "success",
+                                        f"✅ 已將帳號「{target_u}」調整為「{target_new_role}」。",
+                                    )
+                                else:
+                                    st.session_state.acc_alert = ("warning", f"⚠️ 找不到帳號：{target_u}")
                                 st.rerun()
+
+                        if st.button(f"🗑️ 刪除帳號「{target_u}」"):
+                            if (
+                                target_u.lower() == user_now.lower()
+                                or (role != "最高權限" and ROLE_LEVELS.get(target_cur_role, 1) >= role_level)
+                            ):
+                                st.session_state.acc_alert = ("error", "❌ 無權限刪除此帳號。")
+                                st.rerun()
+                            ws_acc = get_gsheet_workbook().worksheet(ACCOUNT_SHEET_NAME)
+                            all_rows = ws_acc.get_all_values()
+                            has_hdr = bool(all_rows and "帳號" in [c.strip() for c in all_rows[0]])
+                            acc_col = [c.strip() for c in all_rows[0]].index("帳號") if has_hdr else 0
+                            start_i = 1 if has_hdr else 0
+                            deleted = False
+                            for i in range(start_i, len(all_rows)):
+                                row = all_rows[i]
+                                if len(row) > acc_col and row[acc_col].strip().lower() == target_u.lower():
+                                    ws_acc.delete_rows(i + 1)
+                                    deleted = True
+                                    break
+                            load_hr_accounts.clear()
+                            st.session_state.acc_alert = (
+                                ("success", f"🗑️ 已成功刪除帳號：{target_u}")
+                                if deleted
+                                else ("warning", f"⚠️ 找不到帳號：{target_u}")
+                            )
+                            st.rerun()
             except Exception as e:
                 st.warning(f"讀取『{ACCOUNT_SHEET_NAME}』失敗：{e}")
 
