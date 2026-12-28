@@ -49,7 +49,7 @@ LOG_HEADERS = [
     "時間", "動作", "教師姓名", "假別", "節數",
     "起日", "迄日", "調代課明細", "來源IP", "裝置/瀏覽器資訊",
 ]
-ACCOUNT_HEADERS = ["帳號", "密碼", "姓名", "角色", "建立時間"]
+ACCOUNT_HEADERS = ["帳號", "密碼", "姓名", "角色", "建立時間", "職稱"]
 
 # ====== 權限階層設定（最高權限 > 高權限 > 教學組 > 網管 > 一般） ======
 ROLE_HIERARCHY = ["最高權限", "高權限", "教學組", "網管", "一般"]
@@ -424,7 +424,7 @@ def apply_dialog_theme_force():
 
 
 # ---------- 密碼雜湊與裝置解析輔助函數 ----------
-def get_greeting_by_time(name: str, now_dt: datetime = None) -> str:
+def get_greeting_by_time(name: str, now_dt: datetime = None, title: str = "教師") -> str:
     if now_dt is None:
         now_dt = datetime.now(TW_TZ)
     h = now_dt.hour
@@ -437,8 +437,40 @@ def get_greeting_by_time(name: str, now_dt: datetime = None) -> str:
     else:
         greet = "晚安"
         wish = "今天辛苦了，早點休息喔！"
-    display = f"{name} 老師" if name and name not in ("最高管理員", "最高權限") else (name or "老師")
+    clean_n = str(name or "").replace("\u3000", "").strip()
+    clean_t = str(title or "").replace("\u3000", "").strip() or "教師"
+    if clean_n and clean_n not in ("最高管理員", "最高權限"):
+        display = f"{clean_n}{clean_t}"
+    else:
+        display = clean_n or clean_t
     return f"{greet}，{display}！{wish}"
+
+
+def get_user_display_title(
+    df_all: pd.DataFrame,
+    user_code: str = "",
+    user_name: str = "",
+    account_title: str = "",
+) -> str:
+    """職稱優先順序：1. 帳號管理填寫的職稱  2. 總課表 D 欄  3. 空白顯示「教師」"""
+    acc_t = _clean_text(account_title)
+    if acc_t:
+        return acc_t
+    if df_all is not None and len(df_all) > 0 and len(df_all.columns) >= 4:
+        col_d = df_all.columns[3]  # 總課表 D 欄（0-based index 3）
+        sub = pd.DataFrame()
+        clean_code = _clean_text(user_code)
+        clean_name = _clean_text(user_name)
+        if clean_code and "教師代碼" in df_all.columns:
+            sub = df_all[df_all["教師代碼"].astype(str).str.strip().str.lower() == clean_code.lower()]
+        if len(sub) == 0 and clean_name and "教師姓名" in df_all.columns:
+            sub = df_all[df_all["教師姓名"].astype(str).str.strip() == clean_name]
+        if len(sub) > 0:
+            for val in sub[col_d].tolist():
+                raw_d = _clean_text(val)
+                if raw_d and raw_d.lower() not in ("nan", "none") and raw_d not in ("-", "—"):
+                    return raw_d
+    return "教師"
 
 
 def hash_password(raw_pwd: str) -> str:
@@ -768,7 +800,7 @@ def record_login_failure(acct_key: str, client_ip: str = "") -> str:
             state["fails"] = []
             state["require_captcha"] = True
             acct_locked_now = True
-            hint = f"🔒 帳號「{acct_key}」5 分鐘內已連續錯誤 {LOGIN_LOCK_THRESHOLD} 次，已鎖定 {lock_mins} 分鐘並啟用驗證碼，請稍後再試！"
+            hint = f"🔒 5 分鐘內已連續登入錯誤 {LOGIN_LOCK_THRESHOLD} 次，已暫時鎖定 {lock_mins} 分鐘並啟用驗證碼，請稍後再試！"
         else:
             left = LOGIN_LOCK_THRESHOLD - len(state["fails"])
             hint = f"（5 分鐘內再錯誤 {left} 次將鎖定帳號並啟用驗證碼）"
@@ -829,7 +861,7 @@ def clear_auth_session():
     st.session_state.last_teacher_a = "請選擇"
     st.session_state.swap_alert = None
     for k in (
-        "auth_user", "auth_name", "auth_role", "preview_role",
+        "auth_user", "auth_name", "auth_title", "auth_role", "preview_role",
         "swap_teacher_a", "q_teacher", "last_activity_ts",
         "active_admin_page", "perm_alert",
     ):
@@ -1546,16 +1578,16 @@ def upsert_user_password(
     norm_role = normalize_role(default_role)
     now_str = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M")
 
-    clean_first = [_clean_header(c) for c in all_rows[0]] if all_rows else []
-    has_header = bool(clean_first and "帳號" in clean_first)
+    headers, has_header = _ensure_account_title_col(ws_acc, all_rows)
     if has_header:
-        headers = clean_first
         acc_idx = headers.index("帳號") if "帳號" in headers else 0
         pwd_idx = headers.index("密碼") if "密碼" in headers else 1
         name_idx = headers.index("姓名") if "姓名" in headers else 2
+        role_idx = headers.index("角色") if "角色" in headers else 3
+        time_idx = headers.index("建立時間") if "建立時間" in headers else 4
         start_row_idx = 1
     else:
-        acc_idx, pwd_idx, name_idx = 0, 1, 2
+        acc_idx, pwd_idx, name_idx, role_idx, time_idx = 0, 1, 2, 3, 4
         start_row_idx = 0
 
     for i in range(start_row_idx, len(all_rows)):
@@ -1567,12 +1599,33 @@ def upsert_user_password(
             load_hr_accounts.clear()
             return "updated"
 
-    ws_acc.append_row(
-        [target_u, hashed_pwd, _clean_text(user_name), norm_role, now_str],
-        value_input_option="RAW",
-    )
+    new_row = [""] * len(headers)
+    if acc_idx < len(new_row):
+        new_row[acc_idx] = target_u
+    if pwd_idx < len(new_row):
+        new_row[pwd_idx] = hashed_pwd
+    if name_idx < len(new_row):
+        new_row[name_idx] = _clean_text(user_name)
+    if role_idx < len(new_row):
+        new_row[role_idx] = norm_role
+    if time_idx < len(new_row):
+        new_row[time_idx] = now_str
+
+    ws_acc.append_row(new_row, value_input_option="RAW")
     load_hr_accounts.clear()
     return "inserted"
+
+
+def _ensure_account_title_col(ws_acc, all_rows: list) -> tuple:
+    """確保人事帳號工作表含「職稱」欄位；回傳 (headers, has_header)"""
+    clean_first = [_clean_header(c) for c in all_rows[0]] if all_rows else []
+    if clean_first and "帳號" in clean_first:
+        headers = list(clean_first)
+        if "職稱" not in headers:
+            headers.append("職稱")
+            ws_acc.update_cell(1, len(headers), "職稱")
+        return headers, True
+    return list(ACCOUNT_HEADERS), False
 
 
 def create_new_account(
@@ -1580,6 +1633,7 @@ def create_new_account(
     raw_pwd: str,
     user_name: str = "",
     role: str = "一般",
+    user_title: str = "",
     operator_user: str = None,
     operator_role: str = None,
 ):
@@ -1589,6 +1643,7 @@ def create_new_account(
     target_u = _clean_text(user_code)
     clean_pwd = _clean_text(raw_pwd)
     clean_name = _clean_text(user_name)
+    clean_title = _clean_text(user_title)
     norm_role = normalize_role(role)
 
     if norm_role not in allowed:
@@ -1602,13 +1657,17 @@ def create_new_account(
     ws_acc = get_or_create_worksheet(sh, ACCOUNT_SHEET_NAME, ACCOUNT_HEADERS)
     all_rows = ws_acc.get_all_values()
 
-    clean_first = [_clean_header(c) for c in all_rows[0]] if all_rows else []
-    has_header = bool(clean_first and "帳號" in clean_first)
+    headers, has_header = _ensure_account_title_col(ws_acc, all_rows)
     if has_header:
-        acc_idx = clean_first.index("帳號")
+        acc_idx = headers.index("帳號") if "帳號" in headers else 0
+        pwd_idx = headers.index("密碼") if "密碼" in headers else 1
+        name_idx = headers.index("姓名") if "姓名" in headers else 2
+        role_idx = headers.index("角色") if "角色" in headers else 3
+        time_idx = headers.index("建立時間") if "建立時間" in headers else 4
+        title_idx = headers.index("職稱") if "職稱" in headers else 5
         start_row_idx = 1
     else:
-        acc_idx = 0
+        acc_idx, pwd_idx, name_idx, role_idx, time_idx, title_idx = 0, 1, 2, 3, 4, 5
         start_row_idx = 0
 
     for row in all_rows[start_row_idx:]:
@@ -1617,11 +1676,104 @@ def create_new_account(
 
     hashed_pwd = hash_password(clean_pwd)
     now_str = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M")
-    ws_acc.append_row(
-        [target_u, hashed_pwd, clean_name, norm_role, now_str],
-        value_input_option="RAW",
-    )
+    new_row = [""] * len(headers)
+    if acc_idx < len(new_row):
+        new_row[acc_idx] = target_u
+    if pwd_idx < len(new_row):
+        new_row[pwd_idx] = hashed_pwd
+    if name_idx < len(new_row):
+        new_row[name_idx] = clean_name
+    if role_idx < len(new_row):
+        new_row[role_idx] = norm_role
+    if time_idx < len(new_row):
+        new_row[time_idx] = now_str
+    if title_idx < len(new_row):
+        new_row[title_idx] = clean_title
+
+    ws_acc.append_row(new_row, value_input_option="RAW")
     load_hr_accounts.clear()
+
+
+def update_user_account(
+    orig_user_code: str,
+    new_user_code: str = None,
+    new_name: str = None,
+    new_title: str = None,
+    new_role: str = None,
+    new_raw_pwd: str = "",
+    operator_user: str = None,
+    operator_role: str = None,
+) -> bool:
+    """完整編輯帳號（帳號／姓名／職稱／角色／選填重設密碼，後端強制驗證權限）"""
+    op_u, op_r, allowed = _verify_account_admin_permission(operator_user, operator_role)
+    orig_u = _clean_text(orig_user_code)
+    target_new_u = _clean_text(new_user_code) if new_user_code is not None else orig_u
+    if not target_new_u:
+        raise ValueError("帳號不可為空")
+
+    clean_pwd = _clean_text(new_raw_pwd)
+    if clean_pwd and len(clean_pwd) < 4:
+        raise ValueError("新密碼長度至少需 4 個字元")
+
+    sh = get_gsheet_workbook()
+    ws_acc = get_or_create_worksheet(sh, ACCOUNT_SHEET_NAME, ACCOUNT_HEADERS)
+    all_rows = ws_acc.get_all_values()
+    if not all_rows:
+        return False
+
+    headers, has_header = _ensure_account_title_col(ws_acc, all_rows)
+    start_row_idx = 1 if has_header else 0
+    acc_idx = headers.index("帳號") if "帳號" in headers else 0
+    pwd_idx = headers.index("密碼") if "密碼" in headers else 1
+    name_idx = headers.index("姓名") if "姓名" in headers else 2
+    role_idx = headers.index("角色") if "角色" in headers else 3
+    title_idx = headers.index("職稱") if "職稱" in headers else 5
+
+    target_row_i = None
+    for i in range(start_row_idx, len(all_rows)):
+        row = all_rows[i]
+        if len(row) > acc_idx and _clean_text(row[acc_idx]).lower() == orig_u.lower():
+            target_row_i = i
+            break
+    if target_row_i is None:
+        return False
+
+    # 若修改帳號名稱，檢查是否與其他帳號重複
+    if target_new_u.lower() != orig_u.lower():
+        for i in range(start_row_idx, len(all_rows)):
+            if i == target_row_i:
+                continue
+            row = all_rows[i]
+            if len(row) > acc_idx and _clean_text(row[acc_idx]).lower() == target_new_u.lower():
+                raise ValueError(f"帳號「{target_new_u}」已存在，請改用其他帳號")
+
+    row = all_rows[target_row_i]
+    cur_role = normalize_role(row[role_idx]) if len(row) > role_idx else "一般"
+    is_self = (orig_u.lower() == op_u.lower())
+    if not is_self and op_r != "最高權限" and (
+        ROLE_LEVELS.get(cur_role, 1) >= ROLE_LEVELS.get(op_r, 1) or cur_role not in allowed
+    ):
+        raise PermissionError(f"權限不足：不可編輯「{cur_role}」階層帳號")
+
+    norm_new_role = normalize_role(new_role) if new_role is not None else cur_role
+    if is_self and norm_new_role != cur_role:
+        raise PermissionError("不可調整自己帳號的權限階層")
+    if not is_self and norm_new_role not in allowed:
+        raise PermissionError(f"權限不足：「{op_r}」不可指派「{norm_new_role}」階層")
+
+    row_num = target_row_i + 1
+    ws_acc.update_cell(row_num, acc_idx + 1, target_new_u)
+    if new_name is not None:
+        ws_acc.update_cell(row_num, name_idx + 1, _clean_text(new_name))
+    if new_title is not None:
+        ws_acc.update_cell(row_num, title_idx + 1, _clean_text(new_title))
+    if not is_self:
+        ws_acc.update_cell(row_num, role_idx + 1, norm_new_role)
+    if clean_pwd:
+        ws_acc.update_cell(row_num, pwd_idx + 1, hash_password(clean_pwd))
+
+    load_hr_accounts.clear()
+    return True
 
 
 def update_account_role(
@@ -1757,6 +1909,102 @@ def load_audit_logs():
     return ws.get_all_records()
 
 
+DEFAULT_AUDIT_HEADERS = [
+    "時間", "操作者", "來源IP", "班級名稱", "星期", "節次",
+    "原科目", "新科目", "原教師", "新教師", "原教室/備註", "新教室/備註",
+]
+
+KPI_TARGET_MAP = {
+    "download": ("累計下載／出單", LOG_SHEET_NAME, LOG_HEADERS),
+    "audit": ("課表異動筆數", AUDIT_SHEET_NAME, DEFAULT_AUDIT_HEADERS),
+    "notify": ("調課通知總數", NOTIFY_SHEET_NAME, NOTIFY_HEADERS),
+    "feedback": ("意見回饋數", FEEDBACK_SHEET_NAME, FEEDBACK_HEADERS),
+}
+
+
+def _clear_kpi_cache(target_key: str):
+    if target_key == "download":
+        load_download_logs.clear()
+    elif target_key == "audit":
+        load_audit_logs.clear()
+    elif target_key == "notify":
+        load_swap_notifications.clear()
+    elif target_key == "feedback":
+        load_feedbacks.clear()
+
+
+def clear_kpi_records(
+    target_keys: list,
+    operator_user: str = None,
+    operator_role: str = None,
+) -> dict:
+    """清除指定 KPI 工作表資料列（保留標題列，後端強制驗證權限）"""
+    op_u = _clean_text(
+        operator_user if operator_user is not None else st.session_state.get("auth_user", "")
+    )
+    op_r = normalize_role(
+        operator_role if operator_role is not None else st.session_state.get("auth_role", "一般")
+    )
+    if not op_u or ROLE_LEVELS.get(op_r, 1) < 4:
+        raise PermissionError("權限不足：僅「最高權限」與「高權限」可清除 KPI 統計紀錄")
+
+    sh = get_gsheet_workbook()
+    results = {}
+    for key in target_keys:
+        if key not in KPI_TARGET_MAP:
+            continue
+        label, sheet_name, default_headers = KPI_TARGET_MAP[key]
+        try:
+            ws = sh.worksheet(sheet_name)
+        except gspread.WorksheetNotFound:
+            results[label] = 0
+            continue
+        all_rows = ws.get_all_values()
+        if not all_rows:
+            results[label] = 0
+            continue
+        first_row = [_clean_header(c) for c in all_rows[0]]
+        if any(h in first_row for h in ("時間", "通知時間", "操作者", "意見內容")):
+            header_row = all_rows[0]
+            cleared_cnt = sum(1 for r in all_rows[1:] if any(_clean_text(c) for c in r))
+        else:
+            header_row = default_headers
+            cleared_cnt = sum(1 for r in all_rows if any(_clean_text(c) for c in r))
+        ws.clear()
+        ws.update(values=[header_row], range_name="A1", value_input_option="RAW")
+        _clear_kpi_cache(key)
+        results[label] = cleared_cnt
+    return results
+
+
+@st.dialog("🧹 確認清除統計紀錄")
+def confirm_clear_kpi_dialog(target_keys: list, user_now: str, role_now: str):
+    labels = [KPI_TARGET_MAP[k][0] for k in target_keys if k in KPI_TARGET_MAP]
+    st.warning(
+        "即將清除以下紀錄（保留工作表標題列，**清除後無法復原**）：\n\n"
+        + "\n".join(f"- **{lb}**" for lb in labels)
+    )
+    if "download" in target_keys:
+        st.caption("ℹ️ 清除「累計下載／出單」只會清空『下載紀錄』，不會刪除教師個人的『調代課紀錄』。")
+    c1, c2 = st.columns(2)
+    with c1:
+        if st.button("✅ 確認清除", type="primary", use_container_width=True, key="btn_confirm_kpi_clr"):
+            try:
+                res = clear_kpi_records(
+                    target_keys,
+                    operator_user=user_now,
+                    operator_role=role_now,
+                )
+                detail = "、".join(f"{k} {v} 筆" for k, v in res.items())
+                st.session_state["kpi_alert"] = ("success", f"✅ 已清除完成：{detail}")
+            except Exception as e:
+                st.session_state["kpi_alert"] = ("error", f"❌ 清除失敗：{e}")
+            st.rerun()
+    with c2:
+        if st.button("取消", use_container_width=True, key="btn_cancel_kpi_clr"):
+            st.rerun()
+
+
 def update_timetable_cell(
     target_class: str,
     target_day: str,
@@ -1889,6 +2137,7 @@ for k, v in {
     "swap_alert": None,
     "acc_alert": None,
     "pwd_alert": None,
+    "kpi_alert": None,
     "selected_orig_lbl": "請選擇",
     "last_teacher_a": "請選擇",
     "login_captcha_code": "",
@@ -1932,10 +2181,8 @@ with st.sidebar:
         index=0,
     )
 
-    st.divider()
-    if not st.session_state.get("auth_user"):
-        st.info("🔐 請於畫面中央登入帳號。")
-    else:
+    if st.session_state.get("auth_user"):
+        st.divider()
         with st.expander("👤 帳號資訊與個人紀錄", expanded=True):
             if st.session_state.pwd_alert:
                 lv, msg = st.session_state.pwd_alert
@@ -1956,7 +2203,13 @@ with st.sidebar:
                 st.success(f"已登入：**{disp_name}**（{disp_user}｜階層：{disp_role}）")
             else:
                 st.success(f"已登入：**{disp_user}**（階層：{disp_role}）")
-            st.caption(get_greeting_by_time(disp_name or disp_user))
+            disp_title = get_user_display_title(
+                df_total,
+                user_code=disp_user,
+                user_name=disp_name,
+                account_title=st.session_state.get("auth_title", ""),
+            )
+            st.caption(get_greeting_by_time(disp_name or disp_user, title=disp_title))
             st.caption("⏳ 閒置超過 5 分鐘將自動登出。")
 
             pwd_exp_title = "🔑 修改密碼（SHA-256 加密）" if disp_role == "最高權限" else "🔑 修改密碼"
@@ -3323,11 +3576,19 @@ if not st.session_state.get("auth_user"):
                             except Exception:
                                 pass
 
+                        acc_title = _clean_text(matched[0].get("職稱", ""))
+                        resolved_title = get_user_display_title(
+                            df_total,
+                            user_code=u,
+                            user_name=acc_name,
+                            account_title=acc_title,
+                        )
                         st.session_state.auth_user = u
                         st.session_state.auth_name = acc_name
+                        st.session_state.auth_title = acc_title
                         st.session_state.auth_role = norm_role
                         st.session_state.last_activity_ts = datetime.now(TW_TZ).timestamp()
-                        st.session_state.login_greeting = get_greeting_by_time(acc_name or u)
+                        st.session_state.login_greeting = get_greeting_by_time(acc_name or u, title=resolved_title)
                         log_login_event(u, acc_name or u, norm_role, "成功")
                         if acc_name:
                             st.session_state["swap_dept_a"] = "全部科別"
@@ -3342,7 +3603,7 @@ if not st.session_state.get("auth_user"):
                         if show_login_captcha or need_cap:
                             _refresh_login_captcha()
                             st.session_state["force_acct_captcha"] = need_cap
-                        st.session_state["login_auth_alert"] = ("error", f"找到帳號「{u}」，但密碼不符。{hint}")
+                        st.session_state["login_auth_alert"] = ("error", f"帳號或密碼錯誤。{hint}")
                         st.rerun()
                     elif "教師代碼" in df_total.columns:
                         t_match = df_total[df_total["教師代碼"].str.strip().str.lower() == u.lower()]
@@ -3354,11 +3615,18 @@ if not st.session_state.get("auth_user"):
                             st.session_state["fp_captcha_code"] = ""
                             st.session_state["fp_captcha_ver"] = 0
                             t_name = str(t_match.iloc[0]["教師姓名"]).strip()
+                            resolved_title = get_user_display_title(
+                                df_total,
+                                user_code=u,
+                                user_name=t_name,
+                                account_title="",
+                            )
                             st.session_state.auth_user = u
                             st.session_state.auth_name = t_name
+                            st.session_state.auth_title = ""
                             st.session_state.auth_role = "一般"
                             st.session_state.last_activity_ts = datetime.now(TW_TZ).timestamp()
-                            st.session_state.login_greeting = get_greeting_by_time(t_name)
+                            st.session_state.login_greeting = get_greeting_by_time(t_name, title=resolved_title)
                             log_login_event(u, t_name, "一般", "成功")
                             st.session_state["swap_dept_a"] = "全部科別"
                             st.session_state["swap_teacher_a"] = t_name
@@ -3372,7 +3640,7 @@ if not st.session_state.get("auth_user"):
                             if show_login_captcha or need_cap:
                                 _refresh_login_captcha()
                                 st.session_state["force_acct_captcha"] = need_cap
-                            st.session_state["login_auth_alert"] = ("error", f"教師密碼錯誤（預設密碼與職編相同）。{hint}")
+                            st.session_state["login_auth_alert"] = ("error", f"帳號或密碼錯誤。{hint}")
                             st.rerun()
                         else:
                             hint = record_login_failure(u, client_ip_now)
@@ -3380,7 +3648,7 @@ if not st.session_state.get("auth_user"):
                             if show_login_captcha or need_cap:
                                 _refresh_login_captcha()
                                 st.session_state["force_acct_captcha"] = need_cap
-                            st.session_state["login_auth_alert"] = ("error", f"查無帳號「{u}」。{hint}")
+                            st.session_state["login_auth_alert"] = ("error", f"帳號或密碼錯誤。{hint}")
                             st.rerun()
                     else:
                         hint = record_login_failure(u, client_ip_now)
@@ -4579,6 +4847,12 @@ elif active_page in allowed_admin_tabs:
     )
 
     if role_level >= 4:  # 最高權限、高權限 顯示 KPI 儀表板
+        if st.session_state.get("kpi_alert"):
+            _klv, _kmsg = st.session_state.pop("kpi_alert")
+            if _klv == "success":
+                st.success(_kmsg)
+            else:
+                st.error(_kmsg)
         try:
             _dl_cnt = len(load_download_logs())
             _au_cnt = len(load_audit_logs())
@@ -4589,12 +4863,23 @@ elif active_page in allowed_admin_tabs:
         kc1, kc2, kc3, kc4 = st.columns(4)
         with kc1:
             st.markdown(f"<div class='kpi-card'><div class='kpi-label'>📥 累計下載／出單</div><div class='kpi-val'>{_dl_cnt}</div></div>", unsafe_allow_html=True)
+            if st.button("🧹 清除下載", key="btn_clr_dl", use_container_width=True, disabled=(_dl_cnt == 0)):
+                confirm_clear_kpi_dialog(["download"], user_now, role)
         with kc2:
             st.markdown(f"<div class='kpi-card'><div class='kpi-label'>📝 課表異動筆數</div><div class='kpi-val'>{_au_cnt}</div></div>", unsafe_allow_html=True)
+            if st.button("🧹 清除異動", key="btn_clr_au", use_container_width=True, disabled=(_au_cnt == 0)):
+                confirm_clear_kpi_dialog(["audit"], user_now, role)
         with kc3:
             st.markdown(f"<div class='kpi-card'><div class='kpi-label'>📩 調課通知總數</div><div class='kpi-val'>{_nt_cnt}</div></div>", unsafe_allow_html=True)
+            if st.button("🧹 清除通知", key="btn_clr_nt", use_container_width=True, disabled=(_nt_cnt == 0)):
+                confirm_clear_kpi_dialog(["notify"], user_now, role)
         with kc4:
             st.markdown(f"<div class='kpi-card'><div class='kpi-label'>💬 意見回饋數</div><div class='kpi-val'>{_fb_cnt}</div></div>", unsafe_allow_html=True)
+            if st.button("🧹 清除回饋", key="btn_clr_fb", use_container_width=True, disabled=(_fb_cnt == 0)):
+                confirm_clear_kpi_dialog(["feedback"], user_now, role)
+        if (_dl_cnt + _au_cnt + _nt_cnt + _fb_cnt) > 0:
+            if st.button("🗑️ 一鍵清除全部四項紀錄", key="btn_clr_all_kpi", use_container_width=True):
+                confirm_clear_kpi_dialog(["download", "audit", "notify", "feedback"], user_now, role)
 
     if active_page == "📤 課表上傳與分析":
         st.markdown("#### 📤 分區上傳課表並依學年度寫入 Excel／雲端試算表")
@@ -4912,14 +5197,20 @@ elif active_page in allowed_admin_tabs:
             st.info("ℹ️ 您目前未開放新增、調整或刪除帳號權限。")
         else:
             st.markdown("#### ➕ 新增帳號（密碼自動以 SHA-256 加密儲存）" if role == "最高權限" else "#### ➕ 新增帳號")
-            ac1, ac2, ac3, ac4 = st.columns([1.2, 1.2, 1.2, 1.2])
+            ac1, ac2, ac3, ac4, ac5 = st.columns([1.1, 1.1, 1.0, 1.1, 1.0])
             with ac1:
                 new_acc_u = st.text_input("新帳號", key="new_acc_u")
             with ac2:
                 new_acc_p = st.text_input("密碼（至少 4 碼）", type="password", key="new_acc_p")
             with ac3:
-                new_acc_n = st.text_input("姓名/職稱", key="new_acc_n")
+                new_acc_n = st.text_input("姓名", key="new_acc_n")
             with ac4:
+                new_acc_t = st.text_input(
+                    "職稱（選填）",
+                    placeholder="留空依總課表 D 欄",
+                    key="new_acc_t",
+                )
+            with ac5:
                 new_acc_r = st.selectbox("權限階層", manageable_roles, key="new_acc_r")
 
             if st.button("➕ 新增帳號", type="primary"):
@@ -4934,13 +5225,15 @@ elif active_page in allowed_admin_tabs:
                             new_acc_p,
                             user_name=new_acc_n,
                             role=new_acc_r,
+                            user_title=new_acc_t,
                             operator_user=user_now,
                             operator_role=role,
                         )
                         pwd_note = "（密碼已 SHA-256 加密）" if role == "最高權限" else ""
+                        title_note = f"｜職稱：{_clean_text(new_acc_t)}" if _clean_text(new_acc_t) else ""
                         st.session_state.acc_alert = (
                             "success",
-                            f"✅ 已建立帳號：{_clean_text(new_acc_u)}｜階層：{new_acc_r}{pwd_note}",
+                            f"✅ 已建立帳號：{_clean_text(new_acc_u)}｜階層：{new_acc_r}{title_note}{pwd_note}",
                         )
                         st.rerun()
                     except Exception as e:
@@ -5008,11 +5301,13 @@ elif active_page in allowed_admin_tabs:
                     u_item = _clean_text(r.get("帳號", ""))
                     p_item = _clean_text(r.get("密碼", ""))
                     n_item = _clean_text(r.get("姓名", ""))
+                    title_item = _clean_text(r.get("職稱", ""))
                     r_norm = normalize_role(r.get("角色", "一般"))
                     t_item = _clean_text(r.get("建立時間", ""))
                     row_data = {
                         "帳號": u_item,
                         "姓名": n_item,
+                        "職稱": title_item,
                         "權限階層": f"{r_norm} (Lv.{ROLE_LEVELS.get(r_norm, 1)})",
                     }
                     if role == "最高權限":
@@ -5023,78 +5318,132 @@ elif active_page in allowed_admin_tabs:
                     display_rows.append(row_data)
                 st.dataframe(pd.DataFrame(display_rows), use_container_width=True)
 
-            # 僅允許調整／刪除權限低於自己（最高權限可管理除自己以外全部）
+            # 允許編輯自己（不可更改自身階層／刪除自己），以及權限低於自己的帳號（最高權限可管理全部）
             editable_accs = []
             if manageable_roles:
                 for r in visible_accs:
                     u_item = _clean_text(r.get("帳號", ""))
                     r_norm = normalize_role(r.get("角色", "一般"))
-                    if not u_item or u_item.lower() == user_now.lower():
+                    if not u_item:
                         continue
-                    if role == "最高權限" or (
+                    is_self_item = (u_item.lower() == user_now.lower())
+                    if is_self_item or role == "最高權限" or (
                         r_norm in manageable_roles and ROLE_LEVELS.get(r_norm, 1) < role_level
                     ):
-                        editable_accs.append((u_item, r_norm))
+                        editable_accs.append((u_item, r_norm, r, is_self_item))
 
             if editable_accs:
-                st.markdown("#### 🎚️ 調整帳號權限階層／刪除帳號")
-                ed_labels = [f"{u_i}（目前：{r_i}）" for u_i, r_i in editable_accs]
-                mc1, mc2, mc3 = st.columns([2, 1.4, 1.2])
-                with mc1:
-                    pick_acc_idx = st.selectbox(
-                        "選擇目標帳號",
-                        range(len(editable_accs)),
-                        format_func=lambda i: ed_labels[i],
-                        key="mgr_target_acc",
-                    )
-                    target_u, target_cur_role = editable_accs[pick_acc_idx]
-                with mc2:
-                    default_role_idx = (
-                        manageable_roles.index(target_cur_role)
-                        if target_cur_role in manageable_roles
-                        else 0
-                    )
-                    target_new_role = st.selectbox(
-                        "變更為階層",
-                        manageable_roles,
-                        index=default_role_idx,
-                        key="mgr_new_role",
-                    )
-                with mc3:
-                    st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
-                    if st.button("💾 更新階層", use_container_width=True):
-                        try:
-                            if update_account_role(
-                                target_u,
-                                target_new_role,
-                                operator_user=user_now,
-                                operator_role=role,
-                            ):
-                                st.session_state.acc_alert = (
-                                    "success",
-                                    f"✅ 已將帳號「{target_u}」調整為「{target_new_role}」。",
-                                )
-                            else:
-                                st.session_state.acc_alert = ("warning", f"⚠️ 找不到帳號：{target_u}")
-                        except Exception as e:
-                            st.session_state.acc_alert = ("error", f"❌ 更新失敗：{e}")
-                        st.rerun()
+                st.markdown("#### ✏️ 編輯帳號／刪除帳號")
+                ed_labels = [
+                    f"{u_i}（{_clean_text(r_i.get('姓名', '')) or '未填姓名'}｜{role_i}{'｜目前登入' if self_i else ''}）"
+                    for u_i, role_i, r_i, self_i in editable_accs
+                ]
+                pick_acc_idx = st.selectbox(
+                    "選擇要編輯或刪除的帳號",
+                    range(len(editable_accs)),
+                    format_func=lambda i: ed_labels[i],
+                    key="mgr_target_acc",
+                )
+                target_u, target_cur_role, target_row, target_is_self = editable_accs[pick_acc_idx]
+                target_cur_name = _clean_text(target_row.get("姓名", ""))
+                target_cur_title = _clean_text(target_row.get("職稱", ""))
 
-                if st.button(f"🗑️ 刪除帳號「{target_u}」"):
+                with st.form(key=f"edit_acc_form_{target_u}", clear_on_submit=False):
+                    ec1, ec2, ec3 = st.columns([1.2, 1.2, 1.2])
+                    with ec1:
+                        ed_new_u = st.text_input("帳號", value=target_u, key=f"ed_acc_u_{target_u}")
+                    with ec2:
+                        ed_new_n = st.text_input("姓名", value=target_cur_name, key=f"ed_acc_n_{target_u}")
+                    with ec3:
+                        ed_new_t = st.text_input(
+                            "職稱（選填）",
+                            value=target_cur_title,
+                            placeholder="留空依總課表 D 欄",
+                            key=f"ed_acc_t_{target_u}",
+                        )
+                    ec4, ec5 = st.columns([1.2, 1.6])
+                    with ec4:
+                        if target_is_self:
+                            ed_new_r = st.selectbox(
+                                "權限階層（不可調整自己）",
+                                [target_cur_role],
+                                index=0,
+                                disabled=True,
+                                key=f"ed_acc_r_{target_u}",
+                            )
+                        else:
+                            default_role_idx = (
+                                manageable_roles.index(target_cur_role)
+                                if target_cur_role in manageable_roles
+                                else 0
+                            )
+                            ed_new_r = st.selectbox(
+                                "權限階層",
+                                manageable_roles,
+                                index=default_role_idx,
+                                key=f"ed_acc_r_{target_u}",
+                            )
+                    with ec5:
+                        ed_new_p = st.text_input(
+                            "重設密碼（選填，留空則不修改；至少 4 碼）",
+                            type="password",
+                            key=f"ed_acc_p_{target_u}",
+                        )
+                    save_acc_submitted = st.form_submit_button(
+                        "💾 儲存帳號變更",
+                        type="primary",
+                        use_container_width=True,
+                    )
+
+                if save_acc_submitted:
                     try:
-                        deleted = delete_user_account(
-                            target_u,
+                        updated = update_user_account(
+                            orig_user_code=target_u,
+                            new_user_code=ed_new_u,
+                            new_name=ed_new_n,
+                            new_title=ed_new_t,
+                            new_role=target_cur_role if target_is_self else ed_new_r,
+                            new_raw_pwd=ed_new_p,
                             operator_user=user_now,
                             operator_role=role,
                         )
-                        st.session_state.acc_alert = (
-                            ("success", f"🗑️ 已成功刪除帳號：{target_u}")
-                            if deleted
-                            else ("warning", f"⚠️ 找不到帳號：{target_u}")
-                        )
+                        if updated:
+                            clean_new_u = _clean_text(ed_new_u)
+                            clean_new_n = _clean_text(ed_new_n)
+                            clean_new_t = _clean_text(ed_new_t)
+                            if target_is_self:
+                                st.session_state.auth_user = clean_new_u
+                                st.session_state.auth_name = clean_new_n
+                                st.session_state.auth_title = clean_new_t
+                            pwd_changed_note = "（已更新密碼）" if _clean_text(ed_new_p) else ""
+                            st.session_state.acc_alert = (
+                                "success",
+                                f"✅ 已儲存帳號「{clean_new_u}」變更{pwd_changed_note}。",
+                            )
+                        else:
+                            st.session_state.acc_alert = ("warning", f"⚠️ 找不到帳號：{target_u}")
                     except Exception as e:
-                        st.session_state.acc_alert = ("error", f"❌ 刪除失敗：{e}")
+                        st.session_state.acc_alert = ("error", f"❌ 更新失敗：{e}")
                     st.rerun()
+
+                if not target_is_self:
+                    if st.button(f"🗑️ 刪除帳號「{target_u}」", key=f"btn_del_acc_{target_u}"):
+                        try:
+                            deleted = delete_user_account(
+                                target_u,
+                                operator_user=user_now,
+                                operator_role=role,
+                            )
+                            st.session_state.acc_alert = (
+                                ("success", f"🗑️ 已成功刪除帳號：{target_u}")
+                                if deleted
+                                else ("warning", f"⚠️ 找不到帳號：{target_u}")
+                            )
+                        except Exception as e:
+                            st.session_state.acc_alert = ("error", f"❌ 刪除失敗：{e}")
+                        st.rerun()
+                else:
+                    st.caption("ℹ️ 目前選取的是您登入中的帳號，可編輯帳號／姓名／職稱／密碼，但不可調整自身階層或刪除自己。")
 
     elif active_page == "💬 意見回饋":
         try:
