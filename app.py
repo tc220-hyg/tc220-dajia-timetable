@@ -16,6 +16,12 @@ from google.oauth2.service_account import Credentials
 import gspread
 import pandas as pd
 import streamlit as st
+import base64
+import hmac
+import secrets
+import struct
+import threading
+import zlib
 import streamlit.components.v1 as components
 
 st.set_page_config(
@@ -35,6 +41,7 @@ TEACHER_SWAP_LOG_SHEET = "調代課紀錄"
 FEEDBACK_SHEET_NAME = "意見回饋"
 NOTIFY_SHEET_NAME = "調課通知"
 LOGIN_LOG_SHEET_NAME = "登入紀錄"
+LOGIN_GUARD_SHEET_NAME = "登入鎖定"
 PERM_SHEET_NAME = "權限設定"
 PERM_HEADERS = ["角色", "設定類型", "項目", "啟用", "更新時間"]
 
@@ -242,6 +249,11 @@ LOGIN_LOG_HEADERS = [
     "登入時間", "帳號/職編", "姓名", "角色", "狀態",
     "來源IP", "裝置摘要", "完整裝置資訊",
 ]
+LOGIN_GUARD_HEADERS = [
+    "鎖定鍵", "錯誤時間戳記", "鎖定階層", "鎖定截止時間", "需驗證碼", "更新時間",
+]
+LOGIN_FAIL_WINDOW_SEC = 300   # 5 分鐘計算視窗
+LOGIN_LOCK_THRESHOLD = 3      # 錯誤達 3 次鎖定帳號並啟用驗證碼
 
 # 閒置自動登出秒數（5 分鐘 = 300 秒）
 IDLE_TIMEOUT_SECONDS = 300
@@ -466,40 +478,348 @@ def parse_device_summary(ua: str) -> str:
     return f"{os_name} / {browser}"
 
 
-# ---------- 登入錯誤鎖定機制（5分鐘內錯3次鎖定 5 -> 15 -> 45... 分鐘） ----------
+# ---------- 純 Python PNG 圖形驗證碼（免 Pillow） ----------
+_CAPTCHA_FONT_5X7 = {
+    "0": ["01110", "10001", "10011", "10101", "11001", "10001", "01110"],
+    "1": ["00100", "01100", "00100", "00100", "00100", "00100", "01110"],
+    "2": ["01110", "10001", "00001", "00110", "01000", "10000", "11111"],
+    "3": ["11110", "00001", "00001", "01110", "00001", "00001", "11110"],
+    "4": ["00010", "00110", "01010", "10010", "11111", "00010", "00010"],
+    "5": ["11111", "10000", "11110", "00001", "00001", "10001", "01110"],
+    "6": ["01110", "10000", "11110", "10001", "10001", "10001", "01110"],
+    "7": ["11111", "00001", "00010", "00100", "01000", "01000", "01000"],
+    "8": ["01110", "10001", "10001", "01110", "10001", "10001", "01110"],
+    "9": ["01110", "10001", "10001", "01111", "00001", "00010", "01100"],
+}
+
+
+def generate_captcha_code(length: int = 5) -> str:
+    return "".join(secrets.choice("0123456789") for _ in range(length))
+
+
+def render_captcha_png_base64(code: str, width: int = 190, height: int = 62) -> str:
+    rng = secrets.SystemRandom()
+    pixels = [bytearray([244, 247, 252] * width) for _ in range(height)]
+
+    def _set_px(x: int, y: int, r: int, g: int, b: int):
+        if 0 <= x < width and 0 <= y < height:
+            i = x * 3
+            pixels[y][i], pixels[y][i + 1], pixels[y][i + 2] = r, g, b
+
+    # 干擾線
+    for _ in range(5):
+        y0 = rng.randint(5, height - 6)
+        slope = rng.uniform(-0.25, 0.25)
+        col = (rng.randint(130, 195), rng.randint(145, 205), rng.randint(165, 220))
+        for x in range(width):
+            yy = int(y0 + slope * x)
+            _set_px(x, yy, *col)
+            _set_px(x, yy + 1, *col)
+
+    # 繪製縮放與上下錯位的數字
+    scale = 4
+    step_x = (width - 24) // max(len(code), 1)
+    for idx, ch in enumerate(code):
+        glyph = _CAPTCHA_FONT_5X7.get(ch)
+        if not glyph:
+            continue
+        bx = 14 + idx * step_x + rng.randint(-2, 3)
+        by = 14 + rng.randint(-4, 7)
+        col = (rng.randint(15, 70), rng.randint(35, 95), rng.randint(85, 160))
+        for ry, row_str in enumerate(glyph):
+            for rx, bit in enumerate(row_str):
+                if bit == "1":
+                    for dy in range(scale):
+                        for dx in range(scale):
+                            _set_px(bx + rx * scale + dx, by + ry * scale + dy, *col)
+
+    # 隨機噪點
+    for _ in range(180):
+        _set_px(
+            rng.randint(0, width - 1),
+            rng.randint(0, height - 1),
+            rng.randint(100, 190),
+            rng.randint(110, 200),
+            rng.randint(130, 215),
+        )
+
+    def _chunk(ctype: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack("!I", len(data))
+            + ctype
+            + data
+            + struct.pack("!I", zlib.crc32(ctype + data) & 0xFFFFFFFF)
+        )
+
+    raw = b"".join(b"\x00" + bytes(row) for row in pixels)
+    ihdr = struct.pack("!IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(raw, 9))
+        + _chunk(b"IEND", b"")
+    )
+    return base64.b64encode(png).decode("ascii")
+
+
+def _verify_captcha(user_input: str, expected_code: str) -> bool:
+    clean_in = _clean_text(user_input)
+    clean_exp = _clean_text(expected_code)
+    if not clean_in or not clean_exp:
+        return False
+    return hmac.compare_digest(clean_in, clean_exp)
+
+
+def _refresh_login_captcha():
+    st.session_state["login_captcha_code"] = generate_captcha_code(5)
+    st.session_state["login_captcha_ver"] = st.session_state.get("login_captcha_ver", 0) + 1
+
+
+def _refresh_fp_captcha():
+    st.session_state["fp_captcha_code"] = generate_captcha_code(5)
+    st.session_state["fp_captcha_ver"] = st.session_state.get("fp_captcha_ver", 0) + 1
+
+
+# ---------- 登入錯誤鎖定與驗證碼機制（伺服器端共享 + Google 試算表持久化，防刷新／無痕重置） ----------
+@st.cache_resource
+def _get_login_guard_store():
+    return {
+        "lock": threading.Lock(),
+        "sheet_lock": threading.Lock(),
+        "states": {},
+        "loaded_from_sheet": False,
+        "last_load_attempt_ts": 0.0,
+    }
+
+
+def _acct_guard_key(acct_key: str) -> str:
+    return f"acct:{_clean_text(acct_key).lower()}"
+
+
+def _ip_guard_key(client_ip: str) -> str:
+    return f"ip:{_clean_text(client_ip) or '未知'}"
+
+
+def _serialize_guard_row(gkey: str, state: dict) -> list:
+    now_str = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M:%S")
+    fails_str = ",".join(f"{t:.3f}" for t in state.get("fails", []))
+    return [
+        gkey,
+        fails_str,
+        str(int(state.get("lock_level", 0))),
+        f"{float(state.get('lock_until', 0.0)):.3f}",
+        "1" if state.get("require_captcha") else "0",
+        now_str,
+    ]
+
+
+def _ensure_guard_loaded():
+    store = _get_login_guard_store()
+    if store["loaded_from_sheet"]:
+        return
+    now_ts = datetime.now(TW_TZ).timestamp()
+    if now_ts - store["last_load_attempt_ts"] < 30:
+        return
+    with store["sheet_lock"]:
+        if store["loaded_from_sheet"]:
+            return
+        store["last_load_attempt_ts"] = datetime.now(TW_TZ).timestamp()
+        try:
+            sh = get_gsheet_workbook()
+            try:
+                ws = sh.worksheet(LOGIN_GUARD_SHEET_NAME)
+            except gspread.WorksheetNotFound:
+                store["loaded_from_sheet"] = True
+                return
+            rows = ws.get_all_values()
+            start_idx = 1 if (rows and "鎖定鍵" in rows[0]) else 0
+            loaded = {}
+            cur_ts = datetime.now(TW_TZ).timestamp()
+            for row in rows[start_idx:]:
+                if not row or not _clean_text(row[0]):
+                    continue
+                gkey = _clean_text(row[0])
+                fails_raw = _clean_text(row[1]) if len(row) > 1 else ""
+                fails = []
+                for part in fails_raw.split(","):
+                    part = part.strip()
+                    if not part:
+                        continue
+                    try:
+                        ts = float(part)
+                        if cur_ts - ts <= LOGIN_FAIL_WINDOW_SEC:
+                            fails.append(ts)
+                    except ValueError:
+                        pass
+                try:
+                    lock_level = int(_clean_text(row[2])) if len(row) > 2 and _clean_text(row[2]) else 0
+                except ValueError:
+                    lock_level = 0
+                try:
+                    lock_until = float(_clean_text(row[3])) if len(row) > 3 and _clean_text(row[3]) else 0.0
+                except ValueError:
+                    lock_until = 0.0
+                req_cap = (_clean_text(row[4]) == "1") if len(row) > 4 else False
+                if lock_until > 0 and (cur_ts - lock_until) > 86400:
+                    lock_level = 0
+                    lock_until = 0.0
+                if fails or lock_until > cur_ts or req_cap or lock_level > 0:
+                    loaded[gkey] = {
+                        "fails": fails,
+                        "lock_level": lock_level,
+                        "lock_until": lock_until,
+                        "require_captcha": req_cap,
+                    }
+            with store["lock"]:
+                for gkey, st_obj in loaded.items():
+                    if gkey not in store["states"]:
+                        store["states"][gkey] = st_obj
+            store["loaded_from_sheet"] = True
+        except Exception:
+            pass
+
+
+def _persist_guard_state(gkey: str, state):
+    store = _get_login_guard_store()
+    with store["sheet_lock"]:
+        try:
+            sh = get_gsheet_workbook()
+            ws = get_or_create_worksheet(sh, LOGIN_GUARD_SHEET_NAME, LOGIN_GUARD_HEADERS)
+            col_a = ws.col_values(1)
+            start_idx = 1 if (col_a and "鎖定鍵" in col_a[0]) else 0
+            found_row = None
+            for idx in range(start_idx, len(col_a)):
+                if _clean_text(col_a[idx]) == gkey:
+                    found_row = idx + 1
+                    break
+            if state is None:
+                if found_row is not None:
+                    ws.delete_rows(found_row)
+            else:
+                row_vals = _serialize_guard_row(gkey, state)
+                if found_row is not None:
+                    ws.update(
+                        values=[row_vals],
+                        range_name=f"A{found_row}:F{found_row}",
+                        value_input_option="RAW",
+                    )
+                else:
+                    ws.append_row(row_vals, value_input_option="RAW")
+        except Exception:
+            pass
+
+
 def get_login_lock_remaining(acct_key: str) -> int:
-    state = st.session_state.login_guard.get(acct_key.lower())
-    if not state:
-        return 0
-    lock_until = state.get("lock_until", 0)
-    if lock_until:
-        now_ts = datetime.now(TW_TZ).timestamp()
-        if now_ts < lock_until:
-            return int(lock_until - now_ts) + 1
+    _ensure_guard_loaded()
+    store = _get_login_guard_store()
+    with store["lock"]:
+        state = store["states"].get(_acct_guard_key(acct_key))
+        if not state:
+            return 0
+        lock_until = float(state.get("lock_until", 0.0))
+        if lock_until:
+            now_ts = datetime.now(TW_TZ).timestamp()
+            if now_ts < lock_until:
+                return int(lock_until - now_ts) + 1
     return 0
 
 
-def record_login_failure(acct_key: str) -> str:
-    k = acct_key.lower()
+def is_captcha_required(acct_key: str = "", client_ip: str = "", always_on: bool = False) -> bool:
+    if always_on:
+        return True
+    _ensure_guard_loaded()
+    store = _get_login_guard_store()
+    with store["lock"]:
+        if client_ip:
+            ip_state = store["states"].get(_ip_guard_key(client_ip))
+            if ip_state and ip_state.get("require_captcha"):
+                return True
+        if _clean_text(acct_key):
+            acct_state = store["states"].get(_acct_guard_key(acct_key))
+            if acct_state and acct_state.get("require_captcha"):
+                return True
+    return False
+
+
+def record_login_failure(acct_key: str, client_ip: str = "") -> str:
+    _ensure_guard_loaded()
+    store = _get_login_guard_store()
     now_ts = datetime.now(TW_TZ).timestamp()
-    state = st.session_state.login_guard.setdefault(
-        k, {"fails": [], "lock_level": 0, "lock_until": 0}
-    )
-    state["fails"] = [t for t in state["fails"] if now_ts - t <= 300]
-    state["fails"].append(now_ts)
+    acct_k = _acct_guard_key(acct_key)
+    ip_k = _ip_guard_key(client_ip) if client_ip else ""
+    acct_snap = None
+    ip_snap = None
+    acct_locked_now = False
 
-    if len(state["fails"]) >= 3:
-        state["lock_level"] += 1
-        lock_mins = 5 * (3 ** (state["lock_level"] - 1))  # 5, 15, 45, 135...
-        state["lock_until"] = now_ts + lock_mins * 60
-        state["fails"] = []
-        return f"🔒 帳號「{acct_key}」5 分鐘內已連續登入錯誤 3 次，已鎖定 {lock_mins} 分鐘，請稍後再試！"
-    left = 3 - len(state["fails"])
-    return f"（5 分鐘內再錯誤 {left} 次將鎖定帳號）"
+    with store["lock"]:
+        state = store["states"].setdefault(
+            acct_k, {"fails": [], "lock_level": 0, "lock_until": 0.0, "require_captcha": False}
+        )
+        if state["lock_until"] > 0 and (now_ts - state["lock_until"]) > 86400:
+            state["lock_level"] = 0
+            state["lock_until"] = 0.0
+        state["fails"] = [t for t in state["fails"] if now_ts - t <= LOGIN_FAIL_WINDOW_SEC]
+        state["fails"].append(now_ts)
+
+        if len(state["fails"]) >= LOGIN_LOCK_THRESHOLD:
+            state["lock_level"] += 1
+            lock_mins = 5 * (3 ** (state["lock_level"] - 1))  # 5, 15, 45, 135...
+            state["lock_until"] = now_ts + lock_mins * 60
+            state["fails"] = []
+            state["require_captcha"] = True
+            acct_locked_now = True
+            hint = f"🔒 帳號「{acct_key}」5 分鐘內已連續錯誤 {LOGIN_LOCK_THRESHOLD} 次，已鎖定 {lock_mins} 分鐘並啟用驗證碼，請稍後再試！"
+        else:
+            left = LOGIN_LOCK_THRESHOLD - len(state["fails"])
+            hint = f"（5 分鐘內再錯誤 {left} 次將鎖定帳號並啟用驗證碼）"
+
+        acct_snap = {
+            "fails": list(state["fails"]),
+            "lock_level": state["lock_level"],
+            "lock_until": state["lock_until"],
+            "require_captcha": state["require_captcha"],
+        }
+
+        # IP 維度僅觸發圖形驗證碼，不做硬性鎖定，避免誤鎖共用 Wi-Fi 的其他老師
+        if ip_k:
+            ip_state = store["states"].setdefault(
+                ip_k, {"fails": [], "lock_level": 0, "lock_until": 0.0, "require_captcha": False}
+            )
+            ip_state["fails"] = [t for t in ip_state["fails"] if now_ts - t <= LOGIN_FAIL_WINDOW_SEC]
+            if not ip_state["require_captcha"]:
+                ip_state["fails"].append(now_ts)
+                if len(ip_state["fails"]) >= LOGIN_LOCK_THRESHOLD:
+                    ip_state["require_captcha"] = True
+                    ip_state["fails"] = []
+                    if not acct_locked_now:
+                        hint += " 此來源已多次登入失敗，下次嘗試須輸入圖形驗證碼。"
+            ip_snap = {
+                "fails": list(ip_state["fails"]),
+                "lock_level": ip_state["lock_level"],
+                "lock_until": ip_state["lock_until"],
+                "require_captcha": ip_state["require_captcha"],
+            }
+
+    if acct_snap is not None:
+        _persist_guard_state(acct_k, acct_snap)
+    if ip_k and ip_snap is not None:
+        _persist_guard_state(ip_k, ip_snap)
+    return hint
 
 
-def clear_login_failure(acct_key: str):
-    st.session_state.login_guard.pop(acct_key.lower(), None)
+def clear_login_failure(acct_key: str, client_ip: str = ""):
+    _ensure_guard_loaded()
+    store = _get_login_guard_store()
+    acct_k = _acct_guard_key(acct_key)
+    ip_k = _ip_guard_key(client_ip) if client_ip else ""
+    removed = []
+    with store["lock"]:
+        if store["states"].pop(acct_k, None) is not None:
+            removed.append(acct_k)
+        if ip_k and store["states"].pop(ip_k, None) is not None:
+            removed.append(ip_k)
+    for gkey in removed:
+        _persist_guard_state(gkey, None)
 
 
 def clear_auth_session():
@@ -1083,6 +1403,7 @@ def load_system_flags():
         "enable_swap": True,
         "enable_teacher_query": True,
         "enable_class_query": True,
+        "always_login_captcha": False,
     }
     try:
         ws = get_gsheet_workbook().worksheet(CONFIG_SHEET_NAME)
@@ -1570,7 +1891,13 @@ for k, v in {
     "pwd_alert": None,
     "selected_orig_lbl": "請選擇",
     "last_teacher_a": "請選擇",
-    "login_guard": {},
+    "login_captcha_code": "",
+    "login_captcha_ver": 0,
+    "fp_captcha_code": "",
+    "fp_captcha_ver": 0,
+    "force_acct_captcha": False,
+    "login_auth_alert": None,
+    "fp_alert": None,
     "idle_logout_msg": None,
     "perm_alert": None,
     "preview_role": "最高權限",
@@ -1632,7 +1959,8 @@ with st.sidebar:
             st.caption(get_greeting_by_time(disp_name or disp_user))
             st.caption("⏳ 閒置超過 5 分鐘將自動登出。")
 
-            with st.expander("🔑 修改密碼（SHA-256 加密）"):
+            pwd_exp_title = "🔑 修改密碼（SHA-256 加密）" if disp_role == "最高權限" else "🔑 修改密碼"
+            with st.expander(pwd_exp_title):
                 with st.form("change_pwd_form", clear_on_submit=True):
                     ch_p1 = st.text_input("新密碼（至少 4 碼）", type="password")
                     ch_p2 = st.text_input("再次輸入新密碼", type="password")
@@ -1656,7 +1984,7 @@ with st.sidebar:
                                 )
                                 st.session_state.pwd_alert = (
                                     "success",
-                                    "✅ 密碼已透過 SHA-256 加密儲存！",
+                                    "✅ 密碼已透過 SHA-256 加密儲存！" if disp_role == "最高權限" else "✅ 密碼已更新！",
                                 )
                                 st.rerun()
                             except Exception as e:
@@ -2863,14 +3191,52 @@ if not st.session_state.get("auth_user"):
             unsafe_allow_html=True,
         )
 
+        client_ip_now, _ = get_client_info()
+        always_cap_on = sys_flags.get("always_login_captcha", False)
+        show_login_captcha = (
+            is_captcha_required("", client_ip_now, always_cap_on)
+            or st.session_state.get("force_acct_captcha", False)
+        )
+        if show_login_captcha and not st.session_state.get("login_captcha_code"):
+            st.session_state["login_captcha_code"] = generate_captcha_code(5)
+
         if st.session_state.idle_logout_msg:
             st.warning(st.session_state.idle_logout_msg)
             st.session_state.idle_logout_msg = None
 
+        if st.session_state.get("login_auth_alert"):
+            lv, msg = st.session_state.login_auth_alert
+            if lv == "warning":
+                st.warning(msg)
+            elif lv == "success":
+                st.success(msg)
+            else:
+                st.error(msg)
+            st.session_state.login_auth_alert = None
+
         with st.form("center_login_form", clear_on_submit=False):
             in_user = st.text_input("帳號（老師請輸入職編／教師代碼）", key="center_login_user")
             in_pwd = st.text_input("密碼（老師首次登入預設與職編相同）", type="password", key="center_login_pwd")
+            in_captcha = ""
+            if show_login_captcha:
+                cap_b64 = render_captcha_png_base64(st.session_state["login_captcha_code"])
+                cc1, cc2 = st.columns([1.15, 1.35])
+                with cc1:
+                    st.markdown(
+                        f'<img src="data:image/png;base64,{cap_b64}" alt="驗證碼" '
+                        f'style="border-radius:8px;border:1px solid {border_col};height:58px;margin-top:8px;" />',
+                        unsafe_allow_html=True,
+                    )
+                with cc2:
+                    in_captcha = st.text_input(
+                        "圖形驗證碼（5 碼數字）",
+                        max_chars=5,
+                        key=f"login_captcha_input_{st.session_state['login_captcha_ver']}",
+                    )
             login_submitted = st.form_submit_button("🚀 登入系統", type="primary", use_container_width=True)
+
+        if show_login_captcha:
+            st.button("🔄 換一張驗證碼", key="btn_refresh_login_captcha", on_click=_refresh_login_captcha)
 
         if login_submitted:
             u = _clean_text(in_user)
@@ -2882,6 +3248,21 @@ if not st.session_state.get("auth_user"):
                 if rem_sec > 0:
                     rem_m, rem_s = divmod(rem_sec, 60)
                     st.error(f"🔒 此帳號目前鎖定中，請等待 **{rem_m} 分 {rem_s} 秒** 後再試。")
+                elif is_captcha_required(u, client_ip_now, always_cap_on) and not show_login_captcha:
+                    st.session_state["force_acct_captcha"] = True
+                    _refresh_login_captcha()
+                    st.session_state["login_auth_alert"] = (
+                        "warning",
+                        "🛡️ 此帳號先前多次登入失敗，為保護帳號安全，請先輸入圖形驗證碼後再登入。",
+                    )
+                    st.rerun()
+                elif show_login_captcha and not _verify_captcha(in_captcha, st.session_state.get("login_captcha_code", "")):
+                    _refresh_login_captcha()
+                    st.session_state["login_auth_alert"] = (
+                        "error",
+                        "⚠️ 圖形驗證碼錯誤，已為您更換新驗證碼，請重新輸入。",
+                    )
+                    st.rerun()
                 else:
                     def _match_hr_accounts(accs_list, u_val, p_val, h_val):
                         m_rows = []
@@ -2921,7 +3302,12 @@ if not st.session_state.get("auth_user"):
                     if sheet_err:
                         st.error(f"讀取『{ACCOUNT_SHEET_NAME}』失敗：{sheet_err}")
                     elif matched:
-                        clear_login_failure(u)
+                        clear_login_failure(u, client_ip_now)
+                        st.session_state["force_acct_captcha"] = False
+                        st.session_state["login_captcha_code"] = ""
+                        st.session_state["login_captcha_ver"] = 0
+                        st.session_state["fp_captcha_code"] = ""
+                        st.session_state["fp_captcha_ver"] = 0
                         acc_name = _clean_text(matched[0].get("姓名", ""))
                         if not acc_name and "教師代碼" in df_total.columns:
                             t_sub = df_total[df_total["教師代碼"].str.strip().str.lower() == u.lower()]
@@ -2930,7 +3316,7 @@ if not st.session_state.get("auth_user"):
 
                         norm_role = normalize_role(matched[0].get("角色", "一般"))
 
-                        # 若舊資料仍為明碼，登入成功後自動升級為 SHA-256 加密儲存
+                        # 若舊資料仍為明碼，登入成功後自動升級為 SHA-256 雜湊儲存
                         if matched_is_plaintext:
                             try:
                                 upsert_user_password(u, p, user_name=acc_name, default_role=norm_role)
@@ -2950,13 +3336,23 @@ if not st.session_state.get("auth_user"):
                             st.session_state["q_teacher"] = acc_name
                         st.rerun()
                     elif user_exists_in_sheet:
-                        hint = record_login_failure(u)
+                        hint = record_login_failure(u, client_ip_now)
                         log_login_event(u, "", "未知", "失敗(密碼不符)")
-                        st.error(f"找到帳號「{u}」，但密碼不符。{hint}")
+                        need_cap = is_captcha_required(u, client_ip_now, always_cap_on)
+                        if show_login_captcha or need_cap:
+                            _refresh_login_captcha()
+                            st.session_state["force_acct_captcha"] = need_cap
+                        st.session_state["login_auth_alert"] = ("error", f"找到帳號「{u}」，但密碼不符。{hint}")
+                        st.rerun()
                     elif "教師代碼" in df_total.columns:
                         t_match = df_total[df_total["教師代碼"].str.strip().str.lower() == u.lower()]
                         if len(t_match) > 0 and p == u:
-                            clear_login_failure(u)
+                            clear_login_failure(u, client_ip_now)
+                            st.session_state["force_acct_captcha"] = False
+                            st.session_state["login_captcha_code"] = ""
+                            st.session_state["login_captcha_ver"] = 0
+                            st.session_state["fp_captcha_code"] = ""
+                            st.session_state["fp_captcha_ver"] = 0
                             t_name = str(t_match.iloc[0]["教師姓名"]).strip()
                             st.session_state.auth_user = u
                             st.session_state.auth_name = t_name
@@ -2970,24 +3366,85 @@ if not st.session_state.get("auth_user"):
                             st.session_state["q_teacher"] = t_name
                             st.rerun()
                         elif len(t_match) > 0:
-                            hint = record_login_failure(u)
+                            hint = record_login_failure(u, client_ip_now)
                             log_login_event(u, str(t_match.iloc[0]["教師姓名"]).strip(), "一般", "失敗(密碼錯誤)")
-                            st.error(f"教師密碼錯誤（預設密碼與職編相同）。{hint}")
+                            need_cap = is_captcha_required(u, client_ip_now, always_cap_on)
+                            if show_login_captcha or need_cap:
+                                _refresh_login_captcha()
+                                st.session_state["force_acct_captcha"] = need_cap
+                            st.session_state["login_auth_alert"] = ("error", f"教師密碼錯誤（預設密碼與職編相同）。{hint}")
+                            st.rerun()
                         else:
-                            hint = record_login_failure(u)
-                            st.error(f"查無帳號「{u}」。{hint}")
+                            hint = record_login_failure(u, client_ip_now)
+                            need_cap = is_captcha_required(u, client_ip_now, always_cap_on)
+                            if show_login_captcha or need_cap:
+                                _refresh_login_captcha()
+                                st.session_state["force_acct_captcha"] = need_cap
+                            st.session_state["login_auth_alert"] = ("error", f"查無帳號「{u}」。{hint}")
+                            st.rerun()
                     else:
-                        hint = record_login_failure(u)
-                        st.error(f"帳號或密碼錯誤。{hint}")
+                        hint = record_login_failure(u, client_ip_now)
+                        need_cap = is_captcha_required(u, client_ip_now, always_cap_on)
+                        if show_login_captcha or need_cap:
+                            _refresh_login_captcha()
+                            st.session_state["force_acct_captcha"] = need_cap
+                        st.session_state["login_auth_alert"] = ("error", f"帳號或密碼錯誤。{hint}")
+                        st.rerun()
 
-        with st.expander("❓ 忘記密碼（重設為職編並以 SHA-256 加密）"):
+        with st.expander("❓ 忘記密碼（重設為職編）"):
             st.caption("請輸入您的「職編」與「姓名」驗證，驗證成功將重設密碼為預設值（與職編相同）。")
+            if st.session_state.get("fp_alert"):
+                fp_lv, fp_msg = st.session_state.fp_alert
+                if fp_lv == "success":
+                    st.success(fp_msg)
+                elif fp_lv == "warning":
+                    st.warning(fp_msg)
+                else:
+                    st.error(fp_msg)
+                st.session_state.fp_alert = None
+
             fp_code = st.text_input("職編（教師代碼）", key="center_fp_code")
             fp_name = st.text_input("教師姓名", key="center_fp_name")
+            fp_show_cap = (
+                is_captcha_required("", client_ip_now, always_cap_on)
+                or st.session_state.get("force_acct_captcha", False)
+            )
+            fp_in_cap = ""
+            if fp_show_cap:
+                if not st.session_state.get("fp_captcha_code"):
+                    st.session_state["fp_captcha_code"] = generate_captcha_code(5)
+                fp_b64 = render_captcha_png_base64(st.session_state["fp_captcha_code"])
+                fc1, fc2 = st.columns([1.15, 1.35])
+                with fc1:
+                    st.markdown(
+                        f'<img src="data:image/png;base64,{fp_b64}" alt="驗證碼" '
+                        f'style="border-radius:8px;border:1px solid {border_col};height:58px;margin-top:8px;" />',
+                        unsafe_allow_html=True,
+                    )
+                with fc2:
+                    fp_in_cap = st.text_input(
+                        "圖形驗證碼（5 碼數字）",
+                        max_chars=5,
+                        key=f"fp_captcha_input_{st.session_state['fp_captcha_ver']}",
+                    )
+                st.button("🔄 換一張驗證碼", key="btn_refresh_fp_captcha", on_click=_refresh_fp_captcha)
+
             if st.button("🔄 重設為預設密碼", key="center_fp_btn", use_container_width=True):
                 c_val, n_val = _clean_text(fp_code), _clean_text(fp_name)
                 if not c_val or not n_val:
                     st.warning("請填寫職編與姓名。")
+                elif get_login_lock_remaining(c_val) > 0:
+                    rem_m, rem_s = divmod(get_login_lock_remaining(c_val), 60)
+                    st.error(f"🔒 此帳號目前鎖定中，請等待 **{rem_m} 分 {rem_s} 秒** 後再試。")
+                elif is_captcha_required(c_val, client_ip_now, always_cap_on) and not fp_show_cap:
+                    st.session_state["force_acct_captcha"] = True
+                    _refresh_fp_captcha()
+                    st.session_state["fp_alert"] = ("warning", "🛡️ 此帳號多次驗證失敗，請先輸入圖形驗證碼後再重設。")
+                    st.rerun()
+                elif fp_show_cap and not _verify_captcha(fp_in_cap, st.session_state.get("fp_captcha_code", "")):
+                    _refresh_fp_captcha()
+                    st.session_state["fp_alert"] = ("error", "⚠️ 圖形驗證碼錯誤，已為您更換新驗證碼。")
+                    st.rerun()
                 elif "教師代碼" in df_total.columns:
                     check = df_total[
                         (df_total["教師代碼"].str.strip().str.lower() == c_val.lower())
@@ -2996,12 +3453,24 @@ if not st.session_state.get("auth_user"):
                     if len(check) > 0:
                         try:
                             upsert_user_password(c_val, c_val, n_val, "一般")
-                            clear_login_failure(c_val)
-                            st.success("✅ 已重設為預設密碼（職編）並完成 SHA-256 加密，請重新登入。")
+                            clear_login_failure(c_val, client_ip_now)
+                            st.session_state["force_acct_captcha"] = False
+                            st.session_state["login_captcha_code"] = ""
+                            st.session_state["login_captcha_ver"] = 0
+                            st.session_state["fp_captcha_code"] = ""
+                            st.session_state["fp_captcha_ver"] = 0
+                            st.session_state["fp_alert"] = ("success", "✅ 已重設為預設密碼（職編），請重新登入。")
+                            st.rerun()
                         except Exception as e:
                             st.error(f"重設失敗：{e}")
                     else:
-                        st.error("職編與姓名不符，請確認後再試。")
+                        hint = record_login_failure(c_val, client_ip_now)
+                        need_cap = is_captcha_required(c_val, client_ip_now, always_cap_on)
+                        if fp_show_cap or need_cap:
+                            _refresh_fp_captcha()
+                            st.session_state["force_acct_captcha"] = need_cap
+                        st.session_state["fp_alert"] = ("error", f"職編與姓名不符，請確認後再試。{hint}")
+                        st.rerun()
                 else:
                     st.error("目前課表資料未包含「教師代碼」欄位，請聯絡管理員重設密碼。")
 
@@ -4395,6 +4864,10 @@ elif active_page in allowed_admin_tabs:
         new_swap = st.toggle("啟用「調代課查詢及出單」", value=sys_flags["enable_swap"])
         new_teacher = st.toggle("啟用「各科教師課表查詢」", value=sys_flags["enable_teacher_query"])
         new_class = st.toggle("啟用「各班級課表查詢」", value=sys_flags["enable_class_query"])
+        new_always_captcha = st.toggle(
+            "登入頁面一開始即強制顯示圖形驗證碼（關閉時為錯誤 3 次後啟動）",
+            value=sys_flags.get("always_login_captcha", False),
+        )
         if st.button("💾 儲存功能開關設定", type="primary"):
             try:
                 ws_cfg = get_or_create_worksheet(
@@ -4408,6 +4881,7 @@ elif active_page in allowed_admin_tabs:
                     ["enable_swap", "ON" if new_swap else "OFF", "調代課查詢及出單"],
                     ["enable_teacher_query", "ON" if new_teacher else "OFF", "各科教師課表查詢"],
                     ["enable_class_query", "ON" if new_class else "OFF", "各班級課表查詢"],
+                    ["always_login_captcha", "ON" if new_always_captcha else "OFF", "登入頁一開始即強制顯示圖形驗證碼"],
                 ])
                 load_system_flags.clear()
                 st.success("✅ 功能開關設定已更新！")
@@ -4435,9 +4909,9 @@ elif active_page in allowed_admin_tabs:
             accs_load_err = e
 
         if not manageable_roles:
-            st.info("ℹ️ 您目前未開放新增、調整或刪除帳號權限（僅可檢視同階及以下帳號清單）。")
+            st.info("ℹ️ 您目前未開放新增、調整或刪除帳號權限。")
         else:
-            st.markdown("#### ➕ 新增帳號（密碼自動以 SHA-256 加密儲存）")
+            st.markdown("#### ➕ 新增帳號（密碼自動以 SHA-256 加密儲存）" if role == "最高權限" else "#### ➕ 新增帳號")
             ac1, ac2, ac3, ac4 = st.columns([1.2, 1.2, 1.2, 1.2])
             with ac1:
                 new_acc_u = st.text_input("新帳號", key="new_acc_u")
@@ -4463,9 +4937,10 @@ elif active_page in allowed_admin_tabs:
                             operator_user=user_now,
                             operator_role=role,
                         )
+                        pwd_note = "（密碼已 SHA-256 加密）" if role == "最高權限" else ""
                         st.session_state.acc_alert = (
                             "success",
-                            f"✅ 已建立帳號：{_clean_text(new_acc_u)}｜階層：{new_acc_r}（密碼已 SHA-256 加密）",
+                            f"✅ 已建立帳號：{_clean_text(new_acc_u)}｜階層：{new_acc_r}{pwd_note}",
                         )
                         st.rerun()
                     except Exception as e:
@@ -4516,10 +4991,6 @@ elif active_page in allowed_admin_tabs:
         elif accs:
             st.divider()
             st.markdown("#### 👥 現有帳號清單")
-            if role != "最高權限":
-                st.caption(
-                    f"依權限階層原則，僅顯示與您同階（Lv.{role_level}）及以下之帳號，無法檢視更高權限帳號。"
-                )
 
             # 嚴格過濾：非最高權限者不得看到高於自己階層的帳號（例如 Lv.3 看不到 Lv.4、Lv.5）
             visible_accs = []
@@ -4539,13 +5010,17 @@ elif active_page in allowed_admin_tabs:
                     n_item = _clean_text(r.get("姓名", ""))
                     r_norm = normalize_role(r.get("角色", "一般"))
                     t_item = _clean_text(r.get("建立時間", ""))
-                    display_rows.append({
+                    row_data = {
                         "帳號": u_item,
                         "姓名": n_item,
                         "權限階層": f"{r_norm} (Lv.{ROLE_LEVELS.get(r_norm, 1)})",
-                        "密碼加密狀態": "🔒 SHA-256 已加密" if is_sha256_hash(p_item) else "⚠️ 舊明碼",
-                        "建立時間": t_item,
-                    })
+                    }
+                    if role == "最高權限":
+                        row_data["密碼加密狀態"] = (
+                            "🔒 SHA-256 已加密" if is_sha256_hash(p_item) else "⚠️ 舊明碼"
+                        )
+                    row_data["建立時間"] = t_item
+                    display_rows.append(row_data)
                 st.dataframe(pd.DataFrame(display_rows), use_container_width=True)
 
             # 僅允許調整／刪除權限低於自己（最高權限可管理除自己以外全部）
