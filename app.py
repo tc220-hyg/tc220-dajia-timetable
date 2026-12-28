@@ -1,6 +1,9 @@
 from datetime import date, datetime, time, timedelta, timezone
+from email.header import Header
+from email.mime.text import MIMEText
 import hashlib
 import html
+import smtplib
 from io import BytesIO
 import posixpath
 import re
@@ -49,7 +52,7 @@ LOG_HEADERS = [
     "時間", "動作", "教師姓名", "假別", "節數",
     "起日", "迄日", "調代課明細", "來源IP", "裝置/瀏覽器資訊",
 ]
-ACCOUNT_HEADERS = ["帳號", "密碼", "姓名", "角色", "建立時間", "職稱"]
+ACCOUNT_HEADERS = ["帳號", "密碼", "姓名", "角色", "建立時間", "職稱", "電子郵件"]
 
 # ====== 權限階層設定（最高權限 > 高權限 > 教學組 > 網管 > 一般） ======
 ROLE_HIERARCHY = ["最高權限", "高權限", "教學組", "網管", "一般"]
@@ -254,6 +257,8 @@ LOGIN_GUARD_HEADERS = [
 ]
 LOGIN_FAIL_WINDOW_SEC = 300   # 5 分鐘計算視窗
 LOGIN_LOCK_THRESHOLD = 3      # 錯誤達 3 次鎖定帳號並啟用驗證碼
+LOGIN_ALERT_COOLDOWN_SEC = 300  # 同 IP 持續超過 3 次錯誤時，每隔 5 分鐘再告警一次，避免洗信
+_EMAIL_SIMPLE_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 # 閒置自動登出秒數（5 分鐘 = 300 秒）
 IDLE_TIMEOUT_SECONDS = 300
@@ -773,15 +778,213 @@ def is_captcha_required(acct_key: str = "", client_ip: str = "", always_on: bool
     return False
 
 
-def record_login_failure(acct_key: str, client_ip: str = "") -> str:
+def _parse_email_list(raw_val) -> tuple:
+    """解析多筆 Email（支援逗號、分號、全形標點、空白、換行分隔），回傳 (合法清單, 格式錯誤清單)"""
+    if raw_val is None:
+        return [], []
+    if isinstance(raw_val, (list, tuple)):
+        tokens = []
+        for item in raw_val:
+            tokens.extend(re.split(r"[,;，；\s\u3000]+", str(item or "")))
+    else:
+        tokens = re.split(r"[,;，；\s\u3000]+", str(raw_val or ""))
+    valid, invalid, seen = [], [], set()
+    for tok in tokens:
+        t = _clean_text(tok)
+        if not t:
+            continue
+        if _EMAIL_SIMPLE_RE.match(t):
+            if t.lower() not in seen:
+                seen.add(t.lower())
+                valid.append(t)
+        else:
+            invalid.append(t)
+    return valid, invalid
+
+
+def _get_smtp_config() -> dict:
+    """安全讀取 st.secrets["smtp"]（未設定時回傳空 dict）"""
+    try:
+        if "smtp" in st.secrets:
+            return dict(st.secrets["smtp"])
+    except Exception:
+        pass
+    return {}
+
+
+def _is_smtp_configured(smtp_cfg: dict = None) -> bool:
+    cfg = smtp_cfg if smtp_cfg is not None else _get_smtp_config()
+    host = _clean_text(cfg.get("host", "smtp.gmail.com"))
+    user = _clean_text(cfg.get("user", ""))
+    password = str(cfg.get("password", "")).strip()
+    sender = _clean_text(cfg.get("sender", user))
+    return bool(host and user and password and sender)
+
+
+def _collect_security_alert_recipients(
+    smtp_cfg: dict = None,
+    override_netadmin_raw: str = None,
+    override_superadmin_raw: str = None,
+) -> tuple:
+    """
+    合併並去重所有資安通知收件人：
+    1. 『系統設定』中的網管／最高權限通知信箱（或 UI 即時輸入值）
+    2. 『人事帳號』工作表中角色為「網管」或「最高權限」的「電子郵件」欄
+    3. st.secrets["smtp"]["alert_recipients"]（若有設定）
+    回傳 (去重總清單, 來源明細 dict)
+    """
+    cfg = smtp_cfg if smtp_cfg is not None else _get_smtp_config()
+    alert_cfg = load_security_alert_config()
+
+    net_raw = alert_cfg.get("netadmin_raw", "") if override_netadmin_raw is None else override_netadmin_raw
+    sup_raw = alert_cfg.get("superadmin_raw", "") if override_superadmin_raw is None else override_superadmin_raw
+
+    net_list, _ = _parse_email_list(net_raw)
+    sup_list, _ = _parse_email_list(sup_raw)
+    sec_list, _ = _parse_email_list(cfg.get("alert_recipients", []))
+
+    acc_list = []
+    try:
+        for acc in load_hr_accounts():
+            r_norm = normalize_role(acc.get("角色", ""))
+            if r_norm in ("網管", "最高權限"):
+                raw_e = (
+                    acc.get("電子郵件")
+                    or acc.get("Email")
+                    or acc.get("email")
+                    or ""
+                )
+                valid_e, _ = _parse_email_list(raw_e)
+                acc_list.extend(valid_e)
+    except Exception:
+        pass
+
+    merged, seen = [], set()
+    for grp in (net_list, sup_list, acc_list, sec_list):
+        for addr in grp:
+            key = addr.lower()
+            if key not in seen:
+                seen.add(key)
+                merged.append(addr)
+
+    detail = {
+        "網管設定欄位": net_list,
+        "最高權限設定欄位": sup_list,
+        "人事帳號電子郵件": list(dict.fromkeys(acc_list)),
+        "secrets備援": sec_list,
+    }
+    return merged, detail
+
+
+def _send_smtp_alert(smtp_cfg: dict, recipients: list, subject: str, body: str) -> tuple:
+    """實際透過 SMTP 寄送純文字通知信，回傳 (是否成功, 訊息)"""
+    host = _clean_text(smtp_cfg.get("host", "smtp.gmail.com"))
+    try:
+        port = int(smtp_cfg.get("port", 465))
+    except (TypeError, ValueError):
+        return False, f"SMTP 連接埠設定無效：{smtp_cfg.get('port')}"
+    user = _clean_text(smtp_cfg.get("user", ""))
+    password = str(smtp_cfg.get("password", "")).strip()
+    sender = _clean_text(smtp_cfg.get("sender", user))
+
+    if not (host and user and password and sender):
+        return False, "SMTP 寄件設定不完整（需包含 host、user、password、sender）"
+    if not recipients:
+        return False, "尚未填寫任何有效的通知收件信箱"
+
+    msg = MIMEText(body, "plain", "utf-8")
+    msg["Subject"] = str(Header(subject, "utf-8"))
+    msg["From"] = sender
+    msg["To"] = ", ".join(recipients)
+
+    try:
+        if port == 465:
+            with smtplib.SMTP_SSL(host, port, timeout=12) as server:
+                server.login(user, password)
+                server.sendmail(sender, recipients, msg.as_string())
+        else:
+            with smtplib.SMTP(host, port, timeout=12) as server:
+                server.ehlo()
+                server.starttls()
+                server.ehlo()
+                server.login(user, password)
+                server.sendmail(sender, recipients, msg.as_string())
+        return True, f"已成功寄送至 {len(recipients)} 組信箱"
+    except Exception as exc:
+        return False, f"SMTP 寄信失敗：{exc}"
+
+
+def _send_smtp_alert_worker(smtp_cfg: dict, recipients: list, subject: str, body: str):
+    ok, msg = _send_smtp_alert(smtp_cfg, recipients, subject, body)
+    if not ok:
+        print(f"[SECURITY_ALERT_EMAIL_ERROR] {msg}")
+
+
+def trigger_login_alert_email(
+    trigger_reason: str,
+    acct_key: str,
+    client_ip: str,
+    fail_detail: str,
+    teacher_name: str = "",
+):
+    """在主執行緒讀取設定、收件人與裝置資訊後，於背景執行緒寄送資安通知信"""
+    try:
+        if not load_security_alert_config().get("enabled", True):
+            return
+    except Exception:
+        return
+
+    smtp_cfg = _get_smtp_config()
+    if not _is_smtp_configured(smtp_cfg):
+        return
+
+    recipients, _ = _collect_security_alert_recipients(smtp_cfg)
+    if not recipients:
+        return
+
+    _, ua = get_client_info()
+    dev_summary = parse_device_summary(ua)
+    now_str = datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M:%S")
+    acct_disp = _clean_text(acct_key) or "（空白）"
+    if _clean_text(teacher_name):
+        acct_disp = f"{_clean_text(teacher_name)}（{acct_disp}）"
+
+    subject = f"【課表系統資安通知】{trigger_reason}"
+    body = (
+        "網管與最高權限人員您好，\n\n"
+        "系統偵測到異常登入失敗，詳細資訊如下：\n"
+        f"• 觸發原因：{trigger_reason}\n"
+        f"• 發生時間：{now_str}\n"
+        f"• 嘗試帳號：{acct_disp}\n"
+        f"• 來源 IP：{client_ip or '未知'}\n"
+        f"• 裝置摘要：{dev_summary}\n"
+        f"• 完整裝置：{ua[:200]}\n"
+        f"• 系統處置：{fail_detail}\n\n"
+        "（此信件由臺中市立大甲高中課表查詢與調代課系統自動發送）"
+    )
+    threading.Thread(
+        target=_send_smtp_alert_worker,
+        args=(smtp_cfg, recipients, subject, body),
+        daemon=True,
+    ).start()
+
+
+def record_login_failure(
+    acct_key: str, client_ip: str = "", teacher_name: str = ""
+) -> str:
     _ensure_guard_loaded()
     store = _get_login_guard_store()
     now_ts = datetime.now(TW_TZ).timestamp()
     acct_k = _acct_guard_key(acct_key)
-    ip_k = _ip_guard_key(client_ip) if client_ip else ""
+    clean_ip = _clean_text(client_ip)
+    ip_k = _ip_guard_key(clean_ip) if clean_ip else ""
+    is_real_ip = bool(clean_ip and clean_ip != "未知")
     acct_snap = None
     ip_snap = None
     acct_locked_now = False
+    acct_lock_mins = 0
+    ip_alert_now = False
+    ip_recent_count = 0
 
     with store["lock"]:
         state = store["states"].setdefault(
@@ -795,12 +998,12 @@ def record_login_failure(acct_key: str, client_ip: str = "") -> str:
 
         if len(state["fails"]) >= LOGIN_LOCK_THRESHOLD:
             state["lock_level"] += 1
-            lock_mins = 5 * (3 ** (state["lock_level"] - 1))  # 5, 15, 45, 135...
-            state["lock_until"] = now_ts + lock_mins * 60
+            acct_lock_mins = 5 * (3 ** (state["lock_level"] - 1))  # 5, 15, 45, 135...
+            state["lock_until"] = now_ts + acct_lock_mins * 60
             state["fails"] = []
             state["require_captcha"] = True
             acct_locked_now = True
-            hint = f"🔒 5 分鐘內已連續登入錯誤 {LOGIN_LOCK_THRESHOLD} 次，已暫時鎖定 {lock_mins} 分鐘並啟用驗證碼，請稍後再試！"
+            hint = f"🔒 5 分鐘內已連續登入錯誤 {LOGIN_LOCK_THRESHOLD} 次，已暫時鎖定 {acct_lock_mins} 分鐘並啟用驗證碼，請稍後再試！"
         else:
             left = LOGIN_LOCK_THRESHOLD - len(state["fails"])
             hint = f"（5 分鐘內再錯誤 {left} 次將鎖定帳號並啟用驗證碼）"
@@ -825,6 +1028,21 @@ def record_login_failure(acct_key: str, client_ip: str = "") -> str:
                     ip_state["fails"] = []
                     if not acct_locked_now:
                         hint += " 此來源已多次登入失敗，下次嘗試須輸入圖形驗證碼。"
+
+            # 獨立統計真實來源 IP 於 5 分鐘視窗內的總失敗次數（含啟用驗證碼之後）
+            if is_real_ip:
+                ip_all_map = store.setdefault("ip_alert_fails", {})
+                ip_last_map = store.setdefault("ip_last_alert_ts", {})
+                recent_ts = [t for t in ip_all_map.get(ip_k, []) if now_ts - t <= LOGIN_FAIL_WINDOW_SEC]
+                recent_ts.append(now_ts)
+                ip_all_map[ip_k] = recent_ts
+                ip_recent_count = len(recent_ts)
+                if ip_recent_count >= LOGIN_LOCK_THRESHOLD:
+                    last_sent = ip_last_map.get(ip_k, 0.0)
+                    if now_ts - last_sent >= LOGIN_ALERT_COOLDOWN_SEC:
+                        ip_last_map[ip_k] = now_ts
+                        ip_alert_now = True
+
             ip_snap = {
                 "fails": list(ip_state["fails"]),
                 "lock_level": ip_state["lock_level"],
@@ -836,6 +1054,24 @@ def record_login_failure(acct_key: str, client_ip: str = "") -> str:
         _persist_guard_state(acct_k, acct_snap)
     if ip_k and ip_snap is not None:
         _persist_guard_state(ip_k, ip_snap)
+
+    reasons = []
+    actions = []
+    if acct_locked_now:
+        reasons.append(f"帳號錯誤達 {LOGIN_LOCK_THRESHOLD} 次")
+        actions.append(f"已鎖定帳號 {acct_lock_mins} 分鐘並啟用驗證碼")
+    if ip_alert_now:
+        reasons.append(f"同 IP（{clean_ip}）5 分鐘內錯誤達 {ip_recent_count} 次")
+        actions.append("已啟用圖形驗證碼（未硬鎖共用 IP）")
+    if reasons:
+        trigger_login_alert_email(
+            trigger_reason="、".join(reasons),
+            acct_key=acct_key,
+            client_ip=clean_ip,
+            fail_detail="；".join(actions),
+            teacher_name=teacher_name,
+        )
+
     return hint
 
 
@@ -1436,6 +1672,7 @@ def load_system_flags():
         "enable_teacher_query": True,
         "enable_class_query": True,
         "always_login_captcha": False,
+        "enable_login_alert_email": True,
     }
     try:
         ws = get_gsheet_workbook().worksheet(CONFIG_SHEET_NAME)
@@ -1447,6 +1684,30 @@ def load_system_flags():
     except Exception:
         pass
     return defaults
+
+
+@st.cache_data(ttl=15)
+def load_security_alert_config() -> dict:
+    """讀取『系統設定』中的登入異常 Email 通知開關與收件信箱"""
+    cfg = {
+        "enabled": True,
+        "netadmin_raw": "",
+        "superadmin_raw": "",
+    }
+    try:
+        ws = get_gsheet_workbook().worksheet(CONFIG_SHEET_NAME)
+        for r in ws.get_all_records():
+            k = str(r.get("設定鍵", "")).strip()
+            v = str(r.get("設定值", "")).strip()
+            if k == "enable_login_alert_email":
+                cfg["enabled"] = (v.upper() == "ON")
+            elif k == "alert_email_netadmin":
+                cfg["netadmin_raw"] = v
+            elif k == "alert_email_superadmin":
+                cfg["superadmin_raw"] = v
+    except Exception:
+        pass
+    return cfg
 
 
 def log_login_event(user_code: str, user_name: str, role: str, status: str = "成功"):
@@ -1616,16 +1877,40 @@ def upsert_user_password(
     return "inserted"
 
 
-def _ensure_account_title_col(ws_acc, all_rows: list) -> tuple:
-    """確保人事帳號工作表含「職稱」欄位；回傳 (headers, has_header)"""
+def _find_account_email_idx(headers: list) -> int:
+    for cand in ("電子郵件", "Email", "email"):
+        if cand in headers:
+            return headers.index(cand)
+    return -1
+
+
+def _ensure_account_extra_cols(ws_acc, all_rows: list) -> tuple:
+    """確保人事帳號工作表含「職稱」與「電子郵件」欄位；回傳 (headers, has_header)"""
     clean_first = [_clean_header(c) for c in all_rows[0]] if all_rows else []
     if clean_first and "帳號" in clean_first:
         headers = list(clean_first)
+        missing = []
         if "職稱" not in headers:
-            headers.append("職稱")
-            ws_acc.update_cell(1, len(headers), "職稱")
+            missing.append("職稱")
+        if _find_account_email_idx(headers) < 0:
+            missing.append("電子郵件")
+        if missing:
+            needed_cols = len(headers) + len(missing)
+            try:
+                if hasattr(ws_acc, "col_count") and ws_acc.col_count < needed_cols:
+                    ws_acc.resize(cols=needed_cols)
+            except Exception:
+                pass
+            for col_name in missing:
+                headers.append(col_name)
+                ws_acc.update_cell(1, len(headers), col_name)
         return headers, True
     return list(ACCOUNT_HEADERS), False
+
+
+def _ensure_account_title_col(ws_acc, all_rows: list) -> tuple:
+    """向下相容別名：確保含「職稱」與「電子郵件」欄位"""
+    return _ensure_account_extra_cols(ws_acc, all_rows)
 
 
 def create_new_account(
@@ -1634,6 +1919,7 @@ def create_new_account(
     user_name: str = "",
     role: str = "一般",
     user_title: str = "",
+    user_email: str = "",
     operator_user: str = None,
     operator_role: str = None,
 ):
@@ -1644,6 +1930,7 @@ def create_new_account(
     clean_pwd = _clean_text(raw_pwd)
     clean_name = _clean_text(user_name)
     clean_title = _clean_text(user_title)
+    clean_email = _clean_text(user_email)
     norm_role = normalize_role(role)
 
     if norm_role not in allowed:
@@ -1652,12 +1939,14 @@ def create_new_account(
         raise ValueError("帳號與密碼皆不可為空")
     if len(clean_pwd) < 4:
         raise ValueError("密碼長度至少需 4 個字元")
+    if clean_email and not _EMAIL_SIMPLE_RE.match(clean_email):
+        raise ValueError(f"電子郵件格式不正確：{clean_email}")
 
     sh = get_gsheet_workbook()
     ws_acc = get_or_create_worksheet(sh, ACCOUNT_SHEET_NAME, ACCOUNT_HEADERS)
     all_rows = ws_acc.get_all_values()
 
-    headers, has_header = _ensure_account_title_col(ws_acc, all_rows)
+    headers, has_header = _ensure_account_extra_cols(ws_acc, all_rows)
     if has_header:
         acc_idx = headers.index("帳號") if "帳號" in headers else 0
         pwd_idx = headers.index("密碼") if "密碼" in headers else 1
@@ -1665,9 +1954,12 @@ def create_new_account(
         role_idx = headers.index("角色") if "角色" in headers else 3
         time_idx = headers.index("建立時間") if "建立時間" in headers else 4
         title_idx = headers.index("職稱") if "職稱" in headers else 5
+        email_idx = _find_account_email_idx(headers)
+        if email_idx < 0:
+            email_idx = 6
         start_row_idx = 1
     else:
-        acc_idx, pwd_idx, name_idx, role_idx, time_idx, title_idx = 0, 1, 2, 3, 4, 5
+        acc_idx, pwd_idx, name_idx, role_idx, time_idx, title_idx, email_idx = 0, 1, 2, 3, 4, 5, 6
         start_row_idx = 0
 
     for row in all_rows[start_row_idx:]:
@@ -1689,6 +1981,8 @@ def create_new_account(
         new_row[time_idx] = now_str
     if title_idx < len(new_row):
         new_row[title_idx] = clean_title
+    if email_idx < len(new_row):
+        new_row[email_idx] = clean_email
 
     ws_acc.append_row(new_row, value_input_option="RAW")
     load_hr_accounts.clear()
@@ -1699,12 +1993,13 @@ def update_user_account(
     new_user_code: str = None,
     new_name: str = None,
     new_title: str = None,
+    new_email: str = None,
     new_role: str = None,
     new_raw_pwd: str = "",
     operator_user: str = None,
     operator_role: str = None,
 ) -> bool:
-    """完整編輯帳號（帳號／姓名／職稱／角色／選填重設密碼，後端強制驗證權限）"""
+    """完整編輯帳號（帳號／姓名／職稱／電子郵件／角色／選填重設密碼，後端強制驗證權限）"""
     op_u, op_r, allowed = _verify_account_admin_permission(operator_user, operator_role)
     orig_u = _clean_text(orig_user_code)
     target_new_u = _clean_text(new_user_code) if new_user_code is not None else orig_u
@@ -1715,19 +2010,26 @@ def update_user_account(
     if clean_pwd and len(clean_pwd) < 4:
         raise ValueError("新密碼長度至少需 4 個字元")
 
+    clean_email = _clean_text(new_email) if new_email is not None else None
+    if clean_email and not _EMAIL_SIMPLE_RE.match(clean_email):
+        raise ValueError(f"電子郵件格式不正確：{clean_email}")
+
     sh = get_gsheet_workbook()
     ws_acc = get_or_create_worksheet(sh, ACCOUNT_SHEET_NAME, ACCOUNT_HEADERS)
     all_rows = ws_acc.get_all_values()
     if not all_rows:
         return False
 
-    headers, has_header = _ensure_account_title_col(ws_acc, all_rows)
+    headers, has_header = _ensure_account_extra_cols(ws_acc, all_rows)
     start_row_idx = 1 if has_header else 0
     acc_idx = headers.index("帳號") if "帳號" in headers else 0
     pwd_idx = headers.index("密碼") if "密碼" in headers else 1
     name_idx = headers.index("姓名") if "姓名" in headers else 2
     role_idx = headers.index("角色") if "角色" in headers else 3
     title_idx = headers.index("職稱") if "職稱" in headers else 5
+    email_idx = _find_account_email_idx(headers)
+    if email_idx < 0:
+        email_idx = 6
 
     target_row_i = None
     for i in range(start_row_idx, len(all_rows)):
@@ -1767,6 +2069,8 @@ def update_user_account(
         ws_acc.update_cell(row_num, name_idx + 1, _clean_text(new_name))
     if new_title is not None:
         ws_acc.update_cell(row_num, title_idx + 1, _clean_text(new_title))
+    if clean_email is not None:
+        ws_acc.update_cell(row_num, email_idx + 1, clean_email)
     if not is_self:
         ws_acc.update_cell(row_num, role_idx + 1, norm_new_role)
     if clean_pwd:
@@ -2174,7 +2478,7 @@ with st.sidebar:
         ["系統預設黑體", "微軟正黑體", "標楷體", "新細明體"],
         index=0,
     )
-    font_size = st.slider("網頁字體大小 (px)", min_value=14, max_value=24, value=16)
+    font_size = st.slider("網頁字體大小 (px)", min_value=14, max_value=24, value=20)
     docx_font_choice = st.selectbox(
         "調代課單 Word 字型",
         ["標楷體", "微軟正黑體", "新細明體"],
@@ -2470,6 +2774,54 @@ st.markdown(
     section[data-testid="stSidebar"] span,
     section[data-testid="stSidebar"] strong {{
         color: {text_main} !important;
+    }}
+
+    /* ===== 3-1. 左側工具欄（Sidebar）文字大小同步跟隨滑桿 ===== */
+    section[data-testid="stSidebar"] {{
+        font-size: {font_size}px !important;
+    }}
+    section[data-testid="stSidebar"] p,
+    section[data-testid="stSidebar"] li,
+    section[data-testid="stSidebar"] label,
+    section[data-testid="stSidebar"] label p,
+    section[data-testid="stSidebar"] label span:not([data-testid="stIconMaterial"]),
+    section[data-testid="stSidebar"] div[data-testid="stButton"] button,
+    section[data-testid="stSidebar"] div[data-testid="stButton"] button p,
+    section[data-testid="stSidebar"] div[data-testid="stFormSubmitButton"] button,
+    section[data-testid="stSidebar"] div[data-testid="stFormSubmitButton"] button p,
+    section[data-testid="stSidebar"] div[data-testid="stWidgetLabel"] p,
+    section[data-testid="stSidebar"] div[data-testid="stWidgetLabel"] label,
+    section[data-testid="stSidebar"] div[data-testid="stMarkdownContainer"] p,
+    section[data-testid="stSidebar"] div[data-testid="stMarkdownContainer"] li,
+    section[data-testid="stSidebar"] div[data-testid="stMarkdownContainer"] strong,
+    section[data-testid="stSidebar"] div[data-testid="stAlert"] p,
+    section[data-testid="stSidebar"] details[data-testid="stExpander"] > summary p,
+    section[data-testid="stSidebar"] div[data-testid="stExpander"] > details > summary p,
+    section[data-testid="stSidebar"] div[data-baseweb="select"] div,
+    section[data-testid="stSidebar"] div[data-baseweb="select"] span,
+    section[data-testid="stSidebar"] div[data-baseweb="input"] input,
+    section[data-testid="stSidebar"] div[data-testid="stRadio"] label p,
+    section[data-testid="stSidebar"] div[data-testid="stSlider"] div[data-testid="stTickBar"] span,
+    section[data-testid="stSidebar"] div[data-testid="stThumbValue"] {{
+        font-size: {font_size}px !important;
+        line-height: 1.45 !important;
+    }}
+    section[data-testid="stSidebar"] h1 {{
+        font-size: {int(font_size * 1.4)}px !important;
+    }}
+    section[data-testid="stSidebar"] h2 {{
+        font-size: {int(font_size * 1.25)}px !important;
+    }}
+    section[data-testid="stSidebar"] h3 {{
+        font-size: {int(font_size * 1.12)}px !important;
+    }}
+    section[data-testid="stSidebar"] div[data-testid="stCaptionContainer"] p,
+    section[data-testid="stSidebar"] div[data-testid="stCaptionContainer"] span {{
+        font-size: {max(12, int(font_size * 0.88))}px !important;
+    }}
+    div[data-baseweb="popover"] li[role="option"],
+    div[data-baseweb="popover"] li[role="option"] * {{
+        font-size: {font_size}px !important;
     }}
 
     /* ===== 4. Expander 折疊標題 ===== */
@@ -3597,8 +3949,12 @@ if not st.session_state.get("auth_user"):
                             st.session_state["q_teacher"] = acc_name
                         st.rerun()
                     elif user_exists_in_sheet:
-                        hint = record_login_failure(u, client_ip_now)
-                        log_login_event(u, "", "未知", "失敗(密碼不符)")
+                        _fail_name = next(
+                            (_clean_text(r.get("姓名", "")) for r in accs if _clean_text(r.get("帳號", "")).lower() == u.lower()),
+                            "",
+                        )
+                        hint = record_login_failure(u, client_ip_now, teacher_name=_fail_name)
+                        log_login_event(u, _fail_name, "未知", "失敗(密碼不符)")
                         need_cap = is_captcha_required(u, client_ip_now, always_cap_on)
                         if show_login_captcha or need_cap:
                             _refresh_login_captcha()
@@ -3634,8 +3990,9 @@ if not st.session_state.get("auth_user"):
                             st.session_state["q_teacher"] = t_name
                             st.rerun()
                         elif len(t_match) > 0:
-                            hint = record_login_failure(u, client_ip_now)
-                            log_login_event(u, str(t_match.iloc[0]["教師姓名"]).strip(), "一般", "失敗(密碼錯誤)")
+                            _t_fail_name = str(t_match.iloc[0]["教師姓名"]).strip()
+                            hint = record_login_failure(u, client_ip_now, teacher_name=_t_fail_name)
+                            log_login_event(u, _t_fail_name, "一般", "失敗(密碼錯誤)")
                             need_cap = is_captcha_required(u, client_ip_now, always_cap_on)
                             if show_login_captcha or need_cap:
                                 _refresh_login_captcha()
@@ -5153,26 +5510,141 @@ elif active_page in allowed_admin_tabs:
             "登入頁面一開始即強制顯示圖形驗證碼（關閉時為錯誤 3 次後啟動）",
             value=sys_flags.get("always_login_captcha", False),
         )
-        if st.button("💾 儲存功能開關設定", type="primary"):
-            try:
-                ws_cfg = get_or_create_worksheet(
-                    get_gsheet_workbook(),
-                    CONFIG_SHEET_NAME,
-                    ["設定鍵", "設定值", "說明"],
-                )
-                ws_cfg.clear()
-                ws_cfg.append_rows([
-                    ["設定鍵", "設定值", "說明"],
-                    ["enable_swap", "ON" if new_swap else "OFF", "調代課查詢及出單"],
-                    ["enable_teacher_query", "ON" if new_teacher else "OFF", "各科教師課表查詢"],
-                    ["enable_class_query", "ON" if new_class else "OFF", "各班級課表查詢"],
-                    ["always_login_captcha", "ON" if new_always_captcha else "OFF", "登入頁一開始即強制顯示圖形驗證碼"],
-                ])
-                load_system_flags.clear()
-                st.success("✅ 功能開關設定已更新！")
-                st.rerun()
-            except Exception as e:
-                st.error(f"寫入『{CONFIG_SHEET_NAME}』失敗：{e}")
+
+        st.divider()
+        st.markdown("#### 📧 登入異常 Email 通知設定（網管／最高權限）")
+        st.caption(
+            f"當單一帳號 5 分鐘內登入錯誤達 **{LOGIN_LOCK_THRESHOLD} 次**，或同一來源 IP 錯誤達 **{LOGIN_LOCK_THRESHOLD} 次以上**時，"
+            f"立即寄信通知下方設定信箱與『{ACCOUNT_SHEET_NAME}』中「網管／最高權限」帳號填寫的電子郵件。"
+            f"（同 IP 持續嘗試每 {LOGIN_ALERT_COOLDOWN_SEC // 60} 分鐘最多告警一次，避免洗爆信箱）"
+        )
+        alert_cfg_cur = load_security_alert_config()
+        new_alert_email_on = st.toggle(
+            "啟用「帳號錯誤達 3 次／同 IP 錯誤 3 次以上」自動寄送 Email 通知",
+            value=alert_cfg_cur.get("enabled", True),
+            key="cfg_enable_login_alert_email",
+        )
+        em_c1, em_c2 = st.columns(2)
+        with em_c1:
+            new_netadmin_emails = st.text_area(
+                "網管通知信箱（多組可用逗號、分號或換行分隔）",
+                value=alert_cfg_cur.get("netadmin_raw", ""),
+                placeholder="例如：netadmin@djsh.tc.edu.tw",
+                height=96,
+                key="cfg_alert_email_netadmin",
+            )
+        with em_c2:
+            new_superadmin_emails = st.text_area(
+                "最高權限人員通知信箱（多組可用逗號、分號或換行分隔）",
+                value=alert_cfg_cur.get("superadmin_raw", ""),
+                placeholder="例如：admin@djsh.tc.edu.tw",
+                height=96,
+                key="cfg_alert_email_superadmin",
+            )
+
+        smtp_cfg_now = _get_smtp_config()
+        smtp_ready = _is_smtp_configured(smtp_cfg_now)
+        merged_preview, merged_detail = _collect_security_alert_recipients(
+            smtp_cfg_now,
+            override_netadmin_raw=new_netadmin_emails,
+            override_superadmin_raw=new_superadmin_emails,
+        )
+        if smtp_ready:
+            st.success(f"✅ 已偵測到 SMTP 寄件設定（寄件帳號：`{_clean_text(smtp_cfg_now.get('user', ''))}`）。")
+        else:
+            st.warning("⚠️ 尚未偵測到 `st.secrets['smtp']` 寄件伺服器設定，通知信暫時無法實際寄出（請展開下方說明設定）。")
+
+        if merged_preview:
+            st.info(f"目前將收到異常通知的信箱（共 **{len(merged_preview)}** 組）：`{'`、`'.join(merged_preview)}`")
+        else:
+            st.caption("目前尚未填入任何通知收件信箱（可在上方兩欄填寫，或至『👥 帳號管理』為網管／最高權限帳號填入電子郵件）。")
+
+        with st.expander("🛠️ SMTP 寄件伺服器設定說明（Streamlit secrets.toml 範例）"):
+            st.markdown(
+                "基於資安考量，寄件帳號與密碼請寫在 `.streamlit/secrets.toml`（或 Streamlit Cloud 的 App Settings → Secrets），"
+                "切勿直接存於 Google 試算表。若使用 Gmail／Google Workspace，請先開啟兩步驟驗證並申請 **16 碼應用程式密碼（移除中間空白）**："
+            )
+            st.code(
+                """[smtp]
+host = "smtp.gmail.com"
+port = 465
+user = "寄件帳號@djsh.tc.edu.tw"
+password = "16碼應用程式密碼(無空白)"
+sender = "寄件帳號@djsh.tc.edu.tw"
+# 可選：若留空，系統會自動抓取「系統功能開關」與「人事帳號」內填寫的信箱
+alert_recipients = []""",
+                language="toml",
+            )
+
+        btn_cfg_save, btn_cfg_test = st.columns([1.4, 1.0])
+        with btn_cfg_save:
+            save_cfg_clicked = st.button("💾 儲存功能開關與通知信箱設定", type="primary", use_container_width=True)
+        with btn_cfg_test:
+            test_mail_clicked = st.button("📨 寄送測試通知信", use_container_width=True)
+
+        if save_cfg_clicked:
+            valid_net, bad_net = _parse_email_list(new_netadmin_emails)
+            valid_sup, bad_sup = _parse_email_list(new_superadmin_emails)
+            if bad_net or bad_sup:
+                bad_parts = []
+                if bad_net:
+                    bad_parts.append(f"網管信箱格式有誤：{', '.join(bad_net)}")
+                if bad_sup:
+                    bad_parts.append(f"最高權限信箱格式有誤：{', '.join(bad_sup)}")
+                st.error("❌ 儲存前請修正以下 Email 格式：" + "；".join(bad_parts))
+            else:
+                try:
+                    ws_cfg = get_or_create_worksheet(
+                        get_gsheet_workbook(),
+                        CONFIG_SHEET_NAME,
+                        ["設定鍵", "設定值", "說明"],
+                    )
+                    ws_cfg.clear()
+                    ws_cfg.append_rows([
+                        ["設定鍵", "設定值", "說明"],
+                        ["enable_swap", "ON" if new_swap else "OFF", "調代課查詢及出單"],
+                        ["enable_teacher_query", "ON" if new_teacher else "OFF", "各科教師課表查詢"],
+                        ["enable_class_query", "ON" if new_class else "OFF", "各班級課表查詢"],
+                        ["always_login_captcha", "ON" if new_always_captcha else "OFF", "登入頁一開始即強制顯示圖形驗證碼"],
+                        ["enable_login_alert_email", "ON" if new_alert_email_on else "OFF", "登入錯誤達3次或同IP錯誤3次以上寄信通知"],
+                        ["alert_email_netadmin", ", ".join(valid_net), "網管人員通知信箱"],
+                        ["alert_email_superadmin", ", ".join(valid_sup), "最高權限人員通知信箱"],
+                    ])
+                    load_system_flags.clear()
+                    load_security_alert_config.clear()
+                    st.success("✅ 功能開關與通知信箱設定已更新！")
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"寫入『{CONFIG_SHEET_NAME}』失敗：{e}")
+
+        if test_mail_clicked:
+            _, bad_net_t = _parse_email_list(new_netadmin_emails)
+            _, bad_sup_t = _parse_email_list(new_superadmin_emails)
+            if bad_net_t or bad_sup_t:
+                st.error("❌ 請先修正欄位內格式不正確的 Email 再測試寄信。")
+            elif not smtp_ready:
+                st.error("❌ 尚未設定 `st.secrets['smtp']`，請先展開上方說明完成 SMTP 設定。")
+            elif not merged_preview:
+                st.warning("⚠️ 目前沒有任何可寄送的收件信箱，請先填入網管或最高權限通知信箱。")
+            else:
+                with st.spinner("正在寄送測試通知信..."):
+                    test_body = (
+                        "這是一封來自「臺中市立大甲高中課表查詢與調代課系統」的測試通知信。\n\n"
+                        f"• 測試操作者：{st.session_state.get('auth_name', '')}（{user_now}）\n"
+                        f"• 測試時間：{datetime.now(TW_TZ).strftime('%Y/%m/%d %H:%M:%S')}\n"
+                        f"• 收件人清單：{', '.join(merged_preview)}\n\n"
+                        "若您收到此信，代表登入異常自動通知功能已正常運作！"
+                    )
+                    ok_t, msg_t = _send_smtp_alert(
+                        smtp_cfg_now,
+                        merged_preview,
+                        "【課表系統資安通知】測試通知信",
+                        test_body,
+                    )
+                if ok_t:
+                    st.success(f"✅ {msg_t}（{', '.join(merged_preview)}）。請記得按左側「儲存」保留最新欄位內容。")
+                else:
+                    st.error(f"❌ {msg_t}")
 
     elif active_page == "👥 帳號管理":
         if st.session_state.acc_alert:
@@ -5197,20 +5669,27 @@ elif active_page in allowed_admin_tabs:
             st.info("ℹ️ 您目前未開放新增、調整或刪除帳號權限。")
         else:
             st.markdown("#### ➕ 新增帳號（密碼自動以 SHA-256 加密儲存）" if role == "最高權限" else "#### ➕ 新增帳號")
-            ac1, ac2, ac3, ac4, ac5 = st.columns([1.1, 1.1, 1.0, 1.1, 1.0])
+            st.caption("填入「網管」或「最高權限」帳號的電子郵件後，登入錯誤達 3 次或同 IP 錯誤 3 次以上時將自動寄信通知（也可於『⚙️ 系統功能開關』集中設定）。")
+            ac1, ac2, ac3 = st.columns([1.0, 1.0, 1.0])
             with ac1:
                 new_acc_u = st.text_input("新帳號", key="new_acc_u")
             with ac2:
                 new_acc_p = st.text_input("密碼（至少 4 碼）", type="password", key="new_acc_p")
             with ac3:
                 new_acc_n = st.text_input("姓名", key="new_acc_n")
+            ac4, ac5, ac6 = st.columns([1.0, 1.3, 1.0])
             with ac4:
                 new_acc_t = st.text_input(
                     "職稱（選填）",
-                    placeholder="留空依總課表 D 欄",
                     key="new_acc_t",
                 )
             with ac5:
+                new_acc_e = st.text_input(
+                    "電子郵件（選填，網管／最高權限收通知用）",
+                    placeholder="例如：admin@djsh.tc.edu.tw",
+                    key="new_acc_e",
+                )
+            with ac6:
                 new_acc_r = st.selectbox("權限階層", manageable_roles, key="new_acc_r")
 
             if st.button("➕ 新增帳號", type="primary"):
@@ -5226,14 +5705,16 @@ elif active_page in allowed_admin_tabs:
                             user_name=new_acc_n,
                             role=new_acc_r,
                             user_title=new_acc_t,
+                            user_email=new_acc_e,
                             operator_user=user_now,
                             operator_role=role,
                         )
                         pwd_note = "（密碼已 SHA-256 加密）" if role == "最高權限" else ""
                         title_note = f"｜職稱：{_clean_text(new_acc_t)}" if _clean_text(new_acc_t) else ""
+                        email_note = f"｜信箱：{_clean_text(new_acc_e)}" if _clean_text(new_acc_e) else ""
                         st.session_state.acc_alert = (
                             "success",
-                            f"✅ 已建立帳號：{_clean_text(new_acc_u)}｜階層：{new_acc_r}{title_note}{pwd_note}",
+                            f"✅ 已建立帳號：{_clean_text(new_acc_u)}｜階層：{new_acc_r}{title_note}{email_note}{pwd_note}",
                         )
                         st.rerun()
                     except Exception as e:
@@ -5302,12 +5783,16 @@ elif active_page in allowed_admin_tabs:
                     p_item = _clean_text(r.get("密碼", ""))
                     n_item = _clean_text(r.get("姓名", ""))
                     title_item = _clean_text(r.get("職稱", ""))
+                    email_item = _clean_text(
+                        r.get("電子郵件") or r.get("Email") or r.get("email") or ""
+                    )
                     r_norm = normalize_role(r.get("角色", "一般"))
                     t_item = _clean_text(r.get("建立時間", ""))
                     row_data = {
                         "帳號": u_item,
                         "姓名": n_item,
                         "職稱": title_item,
+                        "電子郵件": email_item,
                         "權限階層": f"{r_norm} (Lv.{ROLE_LEVELS.get(r_norm, 1)})",
                     }
                     if role == "最高權限":
@@ -5347,6 +5832,9 @@ elif active_page in allowed_admin_tabs:
                 target_u, target_cur_role, target_row, target_is_self = editable_accs[pick_acc_idx]
                 target_cur_name = _clean_text(target_row.get("姓名", ""))
                 target_cur_title = _clean_text(target_row.get("職稱", ""))
+                target_cur_email = _clean_text(
+                    target_row.get("電子郵件") or target_row.get("Email") or target_row.get("email") or ""
+                )
 
                 with st.form(key=f"edit_acc_form_{target_u}", clear_on_submit=False):
                     ec1, ec2, ec3 = st.columns([1.2, 1.2, 1.2])
@@ -5358,11 +5846,17 @@ elif active_page in allowed_admin_tabs:
                         ed_new_t = st.text_input(
                             "職稱（選填）",
                             value=target_cur_title,
-                            placeholder="留空依總課表 D 欄",
                             key=f"ed_acc_t_{target_u}",
                         )
-                    ec4, ec5 = st.columns([1.2, 1.6])
+                    ec4, ec5 = st.columns([1.6, 1.2])
                     with ec4:
+                        ed_new_e = st.text_input(
+                            "電子郵件（選填，網管／最高權限收通知用）",
+                            value=target_cur_email,
+                            placeholder="例如：admin@djsh.tc.edu.tw",
+                            key=f"ed_acc_e_{target_u}",
+                        )
+                    with ec5:
                         if target_is_self:
                             ed_new_r = st.selectbox(
                                 "權限階層（不可調整自己）",
@@ -5383,12 +5877,11 @@ elif active_page in allowed_admin_tabs:
                                 index=default_role_idx,
                                 key=f"ed_acc_r_{target_u}",
                             )
-                    with ec5:
-                        ed_new_p = st.text_input(
-                            "重設密碼（選填，留空則不修改；至少 4 碼）",
-                            type="password",
-                            key=f"ed_acc_p_{target_u}",
-                        )
+                    ed_new_p = st.text_input(
+                        "重設密碼（選填，留空則不修改；至少 4 碼）",
+                        type="password",
+                        key=f"ed_acc_p_{target_u}",
+                    )
                     save_acc_submitted = st.form_submit_button(
                         "💾 儲存帳號變更",
                         type="primary",
@@ -5402,6 +5895,7 @@ elif active_page in allowed_admin_tabs:
                             new_user_code=ed_new_u,
                             new_name=ed_new_n,
                             new_title=ed_new_t,
+                            new_email=ed_new_e,
                             new_role=target_cur_role if target_is_self else ed_new_r,
                             new_raw_pwd=ed_new_p,
                             operator_user=user_now,
